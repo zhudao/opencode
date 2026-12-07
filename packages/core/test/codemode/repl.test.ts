@@ -82,7 +82,7 @@ describe("CodeModeRepl", () => {
 
       const run = (runID: string, code: string, messageID = mid1, runtime = rt) =>
         Effect.gen(function* () {
-          let footer: string | undefined
+          const empty = yield* CodeModeRepl.isEmpty(db, sid, "full:plain")
           const outcome = yield* CodeModeRepl.program({
             db,
             sessionID: sid,
@@ -93,16 +93,16 @@ describe("CodeModeRepl", () => {
             modeKey: "full:plain",
             code,
             bindings: undefined,
-            onFooter: (text) => {
-              footer = text
-            },
           }).run()
           expect(outcome.ok).not.toBe("suspended")
-          return { outcome: outcome as CodeMode.Result, footer }
+          return { outcome: outcome as CodeMode.Result, empty }
         })
 
       // Cell 1 declares a big string + closure using a tool.
-      const c1 = yield* run("r1", "const old = 'x'.repeat(20000); const fn = async () => old.length + (await tools.ping({ n: 4 })).out; old.length")
+      const c1 = yield* run(
+        "r1",
+        "const old = 'x'.repeat(20000); const fn = async () => old.length + (await tools.ping({ n: 4 })).out; old.length",
+      )
       expect(c1.outcome).toMatchObject({ ok: true, value: 20000 })
 
       // Advance past UNLOAD_AFTER_CELLS so `old` and `fn` spill into codemode_repl_blob.
@@ -125,7 +125,7 @@ describe("CodeModeRepl", () => {
       CodeModeRepl.forget(sid)
       const afterRestart = yield* run("r_after", "await fn()")
       expect(afterRestart.outcome).toMatchObject({ ok: true, value: 20005 })
-      expect(afterRestart.footer).toBeUndefined()
+      expect(afterRestart.empty).toBe(false)
 
       // Inventory change (new tool added on a new Runtime) keeps all REPL bindings alive!
       const rt2 = makeToolRuntime({
@@ -138,7 +138,7 @@ describe("CodeModeRepl", () => {
       })
       const swapped = yield* run("r_swap", "[old.length, (await tools.pong({})).ok]", mid1, rt2)
       expect(swapped.outcome).toMatchObject({ ok: true, value: [20000, true] })
-      expect(swapped.footer).toBeUndefined()
+      expect(swapped.empty).toBe(false)
 
       // Fork shares blobs zero-copy and isolates subsequent mutations.
       const forkID = Session.ID.make("ses_repl_fork")
@@ -169,11 +169,11 @@ describe("CodeModeRepl", () => {
       expect(forkRead).toMatchObject({ ok: true, value: 20002 })
       expect(blobsBeforeFork).toBeGreaterThan(0)
 
-      // Mid-history fork (before latest visible_seq) records a reset notice with zero copied blobs.
+      // Mid-history fork (before latest visible_seq) leaves the fork empty with zero copied blobs.
       const earlyForkID = Session.ID.make("ses_repl_early_fork")
       yield* insertSession(earlyForkID)
       yield* CodeModeRepl.fork(db, forkID, earlyForkID, -1)
-      let earlyFooter: string | undefined
+      expect(yield* CodeModeRepl.isEmpty(db, earlyForkID, "full:plain")).toBe(true)
       const earlyRead = yield* CodeModeRepl.program({
         db,
         sessionID: earlyForkID,
@@ -184,19 +184,14 @@ describe("CodeModeRepl", () => {
         modeKey: "full:plain",
         code: "typeof old",
         bindings: undefined,
-        onFooter: (text) => {
-          earlyFooter = text
-        },
       }).run()
       expect(earlyRead).toMatchObject({ ok: true, value: "undefined" })
-      expect(earlyFooter).toContain("[repl reset: forked before latest REPL state")
-      expect(earlyFooter).toContain("old")
 
-      // Revert past visible_seq deletes unreferenced blobs AND reports a reset notice on the next call.
+      // Revert past visible_seq deletes the row and all unreferenced blobs (idempotent on double revert).
       yield* CodeModeRepl.releaseFrom(db, forkID, 0)
-      const remainingBlobs = yield* db.select().from(CodeModeReplBlobTable).all().pipe(Effect.orDie)
-      expect(remainingBlobs).toHaveLength(0)
-      let revertFooter: string | undefined
+      yield* CodeModeRepl.releaseFrom(db, forkID, 0)
+      expect(yield* db.select().from(CodeModeReplBlobTable).all().pipe(Effect.orDie)).toHaveLength(0)
+      expect(yield* CodeModeRepl.isEmpty(db, forkID, "full:plain")).toBe(true)
       const afterRevert = yield* CodeModeRepl.program({
         db,
         sessionID: forkID,
@@ -207,13 +202,8 @@ describe("CodeModeRepl", () => {
         modeKey: "full:plain",
         code: "typeof old",
         bindings: undefined,
-        onFooter: (text) => {
-          revertFooter = text
-        },
       }).run()
       expect(afterRevert).toMatchObject({ ok: true, value: "undefined" })
-      expect(revertFooter).toContain("[repl reset: session reverted")
-      expect(revertFooter).toContain("old")
       yield* CodeModeRepl.releaseSession(db, forkID)
       yield* CodeModeRepl.releaseSession(db, earlyForkID)
     }).pipe(Effect.scoped),
@@ -253,8 +243,8 @@ describe("CodeModeRepl", () => {
       }).run()
       expect(r2).toMatchObject({ ok: true, value: ["hello", "undefined"] })
 
-      // Mode key change resets cleanly and saves the new cell's binding.
-      let footer: string | undefined
+      // Mode key mismatch treats the row as empty and deletes the stale snapshot before the next execute.
+      expect(yield* CodeModeRepl.isEmpty(db, sid, "full:agents")).toBe(true)
       const r3 = yield* CodeModeRepl.program({
         db,
         sessionID: sid,
@@ -265,13 +255,8 @@ describe("CodeModeRepl", () => {
         modeKey: "full:agents",
         code: "const fresh = 7; [typeof keep, fresh]",
         bindings: undefined,
-        onFooter: (text) => {
-          footer = text
-        },
       }).run()
       expect(r3).toMatchObject({ ok: true, value: ["undefined", 7] })
-      expect(footer).toContain("[repl reset:")
-      expect(footer).toContain("keep")
 
       CodeModeRepl.forget(sid)
       const r4 = yield* CodeModeRepl.program({
@@ -397,5 +382,145 @@ describe("CodeModeRepl", () => {
       const leftovers = yield* db.select().from(CodeModeReplBlobTable).all().pipe(Effect.orDie)
       expect(leftovers).toHaveLength(0)
     }).pipe(Effect.scoped),
+  )
+
+  it.live("requests an empty-REPL notice only after prior execute calls or compaction without repeating", () =>
+    Effect.sync(() => {
+      const checkpoint = { type: "compaction", status: "completed" } as unknown as SessionMessage.Info
+      const emitted = {
+        type: "synthetic",
+        metadata: { notice: CodeModeRepl.NOTICE_KIND },
+      } as unknown as SessionMessage.Info
+      const priorExecute = {
+        type: "assistant",
+        content: [{ type: "tool", name: "execute", state: { status: "completed" } }],
+      } as unknown as SessionMessage.Info
+
+      expect(CodeModeRepl.needsEmptyNotice([])).toBe(false)
+      expect(CodeModeRepl.needsEmptyNotice([checkpoint])).toBe(true)
+      expect(CodeModeRepl.needsEmptyNotice([checkpoint, emitted])).toBe(false)
+      expect(CodeModeRepl.needsEmptyNotice([checkpoint, emitted, priorExecute])).toBe(true)
+    }),
+  )
+
+  it.live(
+    "evicts subagents faster than primary sessions, drops idle entries on location teardown, and restores from SQLite",
+    () =>
+      Effect.gen(function* () {
+        const { db, insertSession } = yield* setupDb
+        const primary = Session.ID.make("ses_evict_primary")
+        const child = Session.ID.make("ses_evict_child")
+        const other = Session.ID.make("ses_evict_other")
+        const busy = Session.ID.make("ses_evict_busy")
+        yield* Effect.all([insertSession(primary), insertSession(child), insertSession(other), insertSession(busy)])
+
+        const locA = { directory: AbsolutePath.make("/project/a") }
+        const locB = { directory: AbsolutePath.make("/project/b") }
+        const rt = CodeMode.make({})
+        const runCell = (
+          sessionID: Session.ID,
+          runID: string,
+          code: string,
+          opts?: { location?: typeof locA; subagent?: boolean },
+        ) =>
+          CodeModeRepl.program({
+            db,
+            sessionID,
+            messageID: undefined,
+            runID,
+            runtime: rt,
+            extensions: [],
+            modeKey: "full:plain",
+            location: opts?.location,
+            subagent: opts?.subagent,
+            code,
+            bindings: undefined,
+          }).run()
+
+        try {
+          yield* runCell(primary, "r1", "const val = 'primary'", { location: locA })
+          yield* runCell(child, "r2", "const val = 'child'", { location: locA, subagent: true })
+          yield* runCell(other, "r3", "const val = 'other'", { location: locB })
+          const t0 = Date.now()
+
+          expect(CodeModeRepl.isWarm(primary)).toBe(true)
+          expect(CodeModeRepl.isWarm(child)).toBe(true)
+          expect(CodeModeRepl.isWarm(other)).toBe(true)
+
+          // Subagent evicts after SUBAGENT_IDLE_TTL_MS while primary sessions stay warm.
+          CodeModeRepl.sweepIdle(t0 + CodeModeRepl.SUBAGENT_IDLE_TTL_MS + 100)
+          expect(CodeModeRepl.isWarm(child)).toBe(false)
+          expect(CodeModeRepl.isWarm(primary)).toBe(true)
+          expect(CodeModeRepl.isWarm(other)).toBe(true)
+
+          // Evicted subagent restores losslessly from SQLite on next call.
+          expect(yield* runCell(child, "r4", "val", { location: locA, subagent: true })).toMatchObject({
+            ok: true,
+            value: "child",
+          })
+          expect(CodeModeRepl.isWarm(child)).toBe(true)
+
+          // Moving primary from locA to locB re-tags it so tearing down locA leaves it warm.
+          yield* runCell(primary, "r5", "val", { location: locB })
+
+          // Start a busy cell at locA and verify both forgetLocation and sweepIdle leave it alone.
+          let release!: () => void
+          const gate = new Promise<string>((resolve) => {
+            release = () => resolve("done")
+          })
+          const busyRt = CodeMode.make({
+            tools: {
+              wait: Tool.make({
+                description: "block",
+                input: Schema.Struct({}),
+                output: Schema.String,
+                execute: () => Effect.promise(() => gate),
+              }),
+            },
+          })
+          const busyFiber = yield* CodeModeRepl.program({
+            db,
+            sessionID: busy,
+            messageID: undefined,
+            runID: "r_busy",
+            runtime: busyRt,
+            extensions: [],
+            modeKey: "full:plain",
+            location: locA,
+            code: "const b = await tools.wait(); b",
+            bindings: undefined,
+          })
+            .run()
+            .pipe(Effect.forkChild)
+          yield* Effect.yieldNow
+          while (!CodeModeRepl.isWarm(busy)) yield* Effect.yieldNow
+
+          // Tearing down locA (with trailing slash) evicts idle child at locA, keeps busy at locA and primary/other at locB.
+          CodeModeRepl.forgetLocation({ directory: AbsolutePath.make("/project/a/") })
+          expect(CodeModeRepl.isWarm(child)).toBe(false)
+          expect(CodeModeRepl.isWarm(busy)).toBe(true)
+          expect(CodeModeRepl.isWarm(primary)).toBe(true)
+          expect(CodeModeRepl.isWarm(other)).toBe(true)
+
+          // Primary sessions evict after IDLE_TTL_MS; busy entry still skipped.
+          const t1 = Date.now()
+          CodeModeRepl.sweepIdle(t1 + CodeModeRepl.IDLE_TTL_MS + 100)
+          expect(CodeModeRepl.isWarm(primary)).toBe(false)
+          expect(CodeModeRepl.isWarm(other)).toBe(false)
+          expect(CodeModeRepl.isWarm(busy)).toBe(true)
+
+          release()
+          expect(yield* Fiber.join(busyFiber)).toMatchObject({ ok: true, value: "done" })
+          expect(yield* runCell(primary, "r6", "val", { location: locB })).toMatchObject({
+            ok: true,
+            value: "primary",
+          })
+        } finally {
+          CodeModeRepl.forget(primary)
+          CodeModeRepl.forget(child)
+          CodeModeRepl.forget(other)
+          CodeModeRepl.forget(busy)
+        }
+      }).pipe(Effect.scoped),
   )
 })
