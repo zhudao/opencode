@@ -552,7 +552,8 @@ pub struct PluginGuiInput {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct PluginGuiBundle {
-    pub code: String,
+    pub directory: String,
+    pub manifest: String,
     pub revision: String,
     pub options: IndexMap<String, serde_json::Value>,
 }
@@ -5642,6 +5643,31 @@ pub struct ModelCompatibility {
     pub media_input: Option<ModelMediaInput>,
 }
 
+literal_enum! {
+ModelRealtimeTransportsItem {
+    Webrtc => "webrtc",
+    Websocket => "websocket",
+}
+}
+
+literal_enum! {
+/// `Model.RealtimeAuth`
+ModelRealtimeAuth {
+    Ephemeral => "ephemeral",
+    None => "none",
+    Direct => "direct",
+}
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ModelRealtime {
+    pub protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transports: Option<Vec<ModelRealtimeTransportsItem>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<ModelRealtimeAuth>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ModelSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5786,6 +5812,8 @@ pub struct ModelInfo {
     pub compatibility: Option<ModelCompatibility>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realtime: Option<ModelRealtime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<ModelSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -9222,6 +9250,27 @@ pub struct JobTime {
     pub completed: Option<f64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct JobProgress {
+    #[serde(default, serialize_with = "crate::ser::option_number", skip_serializing_if = "Option::is_none")]
+    pub progress: Option<f64>,
+    #[serde(default, serialize_with = "crate::ser::option_number", skip_serializing_if = "Option::is_none")]
+    pub total: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(
+        rename = "etaSeconds",
+        default,
+        serialize_with = "crate::ser::option_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub eta_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previews: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobShell {
     pub kind: tag::Shell,
@@ -9232,6 +9281,8 @@ pub struct JobShell {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub time: JobTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<JobProgress>,
     #[serde(rename = "shellID")]
     pub shell_id: String,
     pub command: String,
@@ -9247,6 +9298,8 @@ pub struct JobSubagent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub time: JobTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<JobProgress>,
     #[serde(rename = "childSessionID")]
     pub child_session_id: SessionID,
     pub agent: String,
@@ -9263,6 +9316,8 @@ pub struct JobImage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub time: JobTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<JobProgress>,
     pub path: String,
     pub model: String,
 }
@@ -9277,6 +9332,8 @@ pub struct JobVideo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub time: JobTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<JobProgress>,
     pub path: String,
 }
 
@@ -9290,6 +9347,8 @@ pub struct JobCodeMode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub time: JobTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<JobProgress>,
 }
 
 /// `Job.Info`, tagged by `kind`.
@@ -9419,6 +9478,18 @@ impl JobInfo {
             Self::Image(value) => value.time.completed,
             Self::Video(value) => value.time.completed,
             Self::Codemode(value) => value.time.completed,
+            Self::Unknown(_) => None,
+        }
+    }
+
+    /// The `progress` field, of the members that have it.
+    pub fn progress(&self) -> Option<&JobProgress> {
+        match self {
+            Self::Shell(value) => value.progress.as_ref(),
+            Self::Subagent(value) => value.progress.as_ref(),
+            Self::Image(value) => value.progress.as_ref(),
+            Self::Video(value) => value.progress.as_ref(),
+            Self::Codemode(value) => value.progress.as_ref(),
             Self::Unknown(_) => None,
         }
     }
@@ -14349,6 +14420,8 @@ pub struct ConfigEntryDocumentInfoProvidersValueModelsValue {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realtime: Option<ModelRealtime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<ConfigModelSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<IndexMap<String, String>>,
@@ -14577,6 +14650,8 @@ pub struct ConfigEntryDocumentInfoExperimental {
     pub model_speeds: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_codemode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codemode_wait: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codemode_repl: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
