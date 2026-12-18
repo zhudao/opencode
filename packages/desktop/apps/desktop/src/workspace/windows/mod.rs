@@ -18,6 +18,8 @@ use rune::{AppHandle, WindowHandle};
 use crate::App;
 
 pub mod close;
+#[cfg(target_arch = "wasm32")]
+mod legacy_web;
 #[cfg(not(target_arch = "wasm32"))]
 mod life;
 mod open;
@@ -39,14 +41,14 @@ pub(crate) mod tear_stories;
 
 pub use open::{new_window, open_settings_window};
 pub use persistence::quit_saved;
-pub use settings_sync::{sync_color_scheme, sync_keep_service_running, sync_server_removed, sync_settings, sync_zoom};
+pub use settings_sync::{sync_color_scheme, sync_keep_service_running, sync_sections, sync_server_removed, sync_settings, sync_zoom};
 pub use shown::{
     any_other_window_unreported, other_windows_shown, sync_shown,
     visit_other_windows_cached_user_messages,
 };
 pub(crate) use shown::{
     any_other_live_window, any_other_window_page_work_in_flight, any_window_settings_open,
-    other_windows_all_shown, other_windows_use_server,
+    other_windows_all_shown, other_windows_all_shown_scoped, other_windows_use_server, session_shown_servers,
 };
 
 /// Persistent frame key and window id for the singleton popped-out Settings window
@@ -768,7 +770,7 @@ pub fn view_scale(s: &App) -> f32 {
 
 /// A window's own reads and writes on `server`. The event stream is its server's, which every
 /// window on it shares (`peer`).
-pub fn connect(server: &opencode_kit::client::Server, wake: rune::Waker) -> (rune::task::Queue<Request>, rune::task::Queue<Write>, Receiver<Incoming>) {
+pub fn connect(server: &opencode_kit::client::Server, wake: rune::Waker) -> (opencode_kit::async_task::AsyncQueue<Request>, opencode_kit::async_task::AsyncQueue<Write>, Receiver<Incoming>) {
     opencode_kit::client::connect_workers(server.clone(), wake)
 }
 

@@ -59,12 +59,19 @@ pub fn poll_files(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
     let mut should_trim_images = false;
     let mut should_trim_caches = false;
     if !host.files().pending_script_reads.borrow().is_empty() {
-        let reqs: Vec<(String, String)> = host.files().pending_script_reads.borrow_mut().drain(..).collect();
-        for (sid, path) in reqs {
+        let reqs: Vec<_> = host.files().pending_script_reads.borrow_mut().drain(..).collect();
+        for (sid, path, origin) in reqs {
             let prev_rev = host.files().docs_version(&sid);
-            if host.is_live() {
-                ops::read_script_file(host, &sid, &path, false);
-            } else if host.fixture_root().is_some_and(|v| !v.is_null()) {
+            if let Some(base) = host.live_server().map(|s| s.base.clone()) {
+                if host.checked_out_active_session_id().is_some()
+                    && let Some(directory) = crate::data::read_directory(host, &sid, &path)
+                    && origin.matches_live(&base, &directory)
+                {
+                    ops::read_script_file(host, &sid, &path, false);
+                }
+            } else if host.fixture_root().is_some_and(|v| !v.is_null())
+                && origin == path_index::DirKey::fixture(host.session_directory(&sid).unwrap_or(""))
+            {
                 {
                     let pane = host.files_mut();
                     let ws = pane.sessions.entry(sid.clone()).or_default();
@@ -642,11 +649,10 @@ pub fn key_files(host: &mut dyn FilesHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
     };
 
     if host.files().filter.focused {
-        let q = host.files().filter.text.clone();
         if ev.key == Key::Escape {
             tx.instant();
             let pane = host.files_mut();
-            if !q.is_empty() {
+            if !pane.filter.text.is_empty() {
                 pane.filter = TextEdit::new("");
                 pane.filter.focused = true;
             } else {
@@ -654,39 +660,41 @@ pub fn key_files(host: &mut dyn FilesHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             return true;
         }
-        let filtered = ops::filtered_sidebar_files(host, &sid);
-        if !q.trim().is_empty() && !filtered.is_empty() {
-            match &ev.key {
-                Key::Down | Key::Up => {
-                    tx.instant();
-                    let cur = host
-                        .files()
-                        .sessions
-                        .get(&sid)
-                        .and_then(|w| w.highlighted_filter_path.as_deref())
-                        .and_then(|p| filtered.iter().position(|x| x == p));
-                    let delta: isize = if ev.key == Key::Down { 1 } else { -1 };
-                    let next_idx = match cur {
-                        Some(i) => (i as isize + delta).clamp(0, filtered.len() as isize - 1) as usize,
-                        None => 0,
-                    };
-                    if let Some(ws) = host.files_mut().sessions.get_mut(&sid) {
-                        if let Some(buf) = &mut ws.highlighted_filter_path {
-                            buf.clone_from(&filtered[next_idx]);
-                        } else {
-                            ws.highlighted_filter_path = Some(filtered[next_idx].clone());
-                        }
-                    }
-                    return true;
-                }
-                Key::Enter => {
-                    ops::submit_files_filter(host, tx);
-                    return true;
-                }
-                _ => {}
+        if !matches!(ev.key, Key::Down | Key::Up | Key::Enter)
+            || host.files().filter.text.trim().is_empty()
+        {
+            return false;
+        }
+        let Some(filtered) =
+            ops::filtered_sidebar_files_cached(host, &sid).filter(|list| !list.is_empty())
+        else {
+            return false;
+        };
+        if ev.key == Key::Enter {
+            drop(filtered);
+            ops::submit_files_filter(host, tx);
+            return true;
+        }
+        tx.instant();
+        let cur = host
+            .files()
+            .sessions
+            .get(&sid)
+            .and_then(|w| w.highlighted_filter_path.as_deref())
+            .and_then(|p| filtered.iter().position(|x| x.as_str() == p));
+        let delta: isize = if ev.key == Key::Down { 1 } else { -1 };
+        let next_idx = match cur {
+            Some(i) => (i as isize + delta).clamp(0, filtered.len() as isize - 1) as usize,
+            None => 0,
+        };
+        if let Some(ws) = host.files_mut().sessions.get_mut(&sid) {
+            if let Some(buf) = &mut ws.highlighted_filter_path {
+                buf.clone_from(&filtered[next_idx]);
+            } else {
+                ws.highlighted_filter_path = Some(filtered[next_idx].clone());
             }
         }
-        return false;
+        return true;
     }
 
     if let Some(path) = active_path {

@@ -60,6 +60,18 @@ fn attach_queue(app: &App) -> &crate::attachments::AttachQueue {
     }
 }
 
+/// Checks whether `id` is currently editing a queued prompt without reading `&*app.route`.
+#[inline]
+pub(super) fn queue_editing_for_session(app: &App, id: &str) -> bool {
+    app.kernel
+        .slots
+        .get(&crate::queue::QUEUE_OPS)
+        .for_server(app.checkout.active_untracked())
+        .get(id)
+        .and_then(|q| q.editing())
+        .is_some()
+}
+
 // ---------------------------------------------------------------------------------------------
 // Composer and status bar
 
@@ -139,16 +151,6 @@ impl session_view::dock::DockHost for App {
     }
     fn dock_auto_accept(&self, session: &str) -> bool {
         self.auto_accepts(session)
-    }
-    fn dock_question_composer(&self) -> bool {
-        // On by default in every build (`settings/model.tsx`, `opencode#68047`).
-        self.settings.question_composer()
-    }
-    fn dock_question_submit(&self) -> session_view::dock::question::SubmitKey {
-        match self.settings.question_submit {
-            crate::settings::QuestionSubmitKey::Enter => session_view::dock::question::SubmitKey::Enter,
-            crate::settings::QuestionSubmitKey::ModEnter => session_view::dock::question::SubmitKey::ModEnter,
-        }
     }
     fn dock_permission_menu(&self, id: &str, trigger: El) -> El {
         crate::permission::menu_button(self, id, trigger)
@@ -421,9 +423,19 @@ impl ComposerHost for App {
         chips
     }
     fn composer_secret_chips(&self, p: &Pal) -> Vec<El> {
+        if attach_queue_untracked()
+            && self.kernel.slots.version(&crate::session::composer::secrets::COMPOSER_SECRETS) == 0
+        {
+            return Vec::new();
+        }
         crate::session::composer::secrets::chips(self, p)
     }
     fn composer_secret_editor(&self, p: &Pal) -> Option<El> {
+        if attach_queue_untracked()
+            && self.kernel.slots.version(&crate::session::composer::secrets::COMPOSER_SECRETS) == 0
+        {
+            return None;
+        }
         crate::session::composer::secrets::bar_view(self, p)
     }
     fn composer_has_extra_payload(&self) -> bool {
@@ -459,7 +471,11 @@ impl ComposerHost for App {
         matches!(*rune::Tracked::untracked(&self.route), Route::Session { .. })
     }
     fn composer_editing(&self) -> bool {
-        self.queue_editing().is_some()
+        if attach_queue_untracked() {
+            matches!(rune::Tracked::untracked(&self.route), Route::Session { id, .. } if queue_editing_for_session(self, id))
+        } else {
+            self.queue_editing().is_some()
+        }
     }
     fn composer_face(&self, p: &Pal) -> Option<Vec<El>> {
         session_view::dock::face(self, p)
@@ -647,7 +663,7 @@ impl App {
             return true;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if crate::type_to_compose::is_paste_key(ev) {
+        if crate::type_to_compose::is_paste_key(ev, tx) {
             crate::type_to_compose::request_paste_focused(self, tx);
             return true;
         }

@@ -9,20 +9,22 @@
 //! `image/gif`, Windows Qt `"image/png"`, or packed Windows `CF_DIBV5` / `CF_DIB` screenshots that
 //! fail `arboard` + `image` 0.25.10 decoding; `#2502`).
 
-use rune::{ClipboardContent, Key, KeyEvent, Tx};
+use rune::{ClipboardContent, Key, KeyEvent, KeyPlatform, Tx};
 use session_view::composer::ComposerHost;
 use session_view::composer::attachments::{self, FallbackText};
 
 use crate::App;
 
 /// Whether `ev` is a primary paste shortcut: `⌘V` on macOS, `Ctrl+V` or `Shift+Insert` elsewhere.
-pub(crate) fn is_paste_key(ev: &KeyEvent) -> bool {
+pub(crate) fn is_paste_key(ev: &KeyEvent, tx: &Tx) -> bool {
+    let mac = tx.key_platform() == KeyPlatform::Mac;
     let m = ev.mods;
-    let primary_v = ev.is_command('v')
-        && !m.alt
-        && !m.shift
-        && if cfg!(target_os = "macos") { !m.ctrl } else { !m.logo };
-    let shift_insert = !cfg!(target_os = "macos")
+    let primary = if mac { m.cmd || m.logo } else { m.ctrl || m.cmd };
+    let other = if mac { m.ctrl } else { m.logo };
+    let v_key = ev.is_command('v')
+        || (primary && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("v")));
+    let primary_v = v_key && !m.alt && !m.shift && !other;
+    let shift_insert = !mac
         && ev.key == Key::Insert
         && m.shift
         && !m.ctrl
@@ -49,7 +51,7 @@ pub(crate) fn restore_focus_on_window_return(s: &mut App, tx: &mut Tx) {
         || s.kernel.slots.get(&crate::find::FIND).is_open()
         || s.kernel.slots.get(&crate::suggestions::SUGGEST).state.is_open()
         || s.kernel.slots.get(&crate::quote::QUOTE).comment.key().is_some()
-        || s.kernel.slots.get(&crate::line_comments::LINE_COMMENTS).active_card.is_some()
+        || s.active_line_comment_card_key().is_some()
         || !matches!(s.plugins.overlay, crate::plugin_host::Overlay::Closed)
         || crate::plugin_host::services::ui::any_dialog_open(s)
         || (s.narrow()
@@ -69,7 +71,7 @@ pub(crate) fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.takes_stray_keys() {
         return false;
     }
-    if is_paste_key(ev) {
+    if is_paste_key(ev, tx) {
         s.focus_for_stray_key(tx);
         request_paste(s, false, tx);
         return true;
@@ -318,22 +320,9 @@ impl App {
             || self.search.focused
             || crate::plugin_host::field_focused(self)
             || self.kernel.slots.get(&crate::session_menu::MENUS).renaming().is_some()
-            || crate::shell::navigation::groups::is_renaming(self)
+            || self.kernel.slots.get(&crate::tabs::sections::SECTIONS).naming.editing().is_some()
             || self.kernel.slots.get(&crate::quote::QUOTE).comment.draft().is_some_and(|d| d.focused)
-            || {
-                let files = self.kernel.slots.get(&crate::files::FILES);
-                files.filter.focused
-                    || (files.empty_doc.find_open() && files.empty_doc.find_input.focused)
-                    || files
-                        .sessions
-                        .values()
-                        .any(|sf| sf.docs.values().any(|d| d.find_open() && d.find_input.focused))
-            }
-            || {
-                let review = self.kernel.slots.get(&crate::review::REVIEW);
-                (review.empty_diffs.find_open() && review.empty_diffs.find.input.focused)
-                    || review.sessions.values().any(|sr| sr.diffs.find_open() && sr.diffs.find.input.focused)
-            }
+            || crate::files::split::ready_module(self).is_some_and(|m| (m.find_focused)(self))
     }
 
     /// An explicit mic click and the original editor's pending words only need
@@ -357,7 +346,7 @@ impl App {
             && self.kernel.slots.get(&crate::mcp::MCP).open.is_none()
             && !self.plugins.dialog_open()
             && !self.timeline_fx.diagram.is_open()
-            && !self.kernel.slots.get(&crate::files::FILES).has_fullscreen_video()
+            && !crate::files::split::ready_module(self).is_some_and(|m| (m.has_fullscreen_video)(self))
             && !crate::deep_links::asking(self)
             && !self.question_shown()
             && !self.dock_shown()
