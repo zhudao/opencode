@@ -146,12 +146,13 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     let touch = cx.touch_controls();
     session_view::style::set_pointer(cx.hover_none(), touch);
     // Desktop's `(max-width: 767px)`: desktop reads only `"zoom"` width clamped at 768 pt (zero
-    // height subscription so short desktop windows never rebuild per pixel). Touch viewports read
-    // Rune's pre-keyboard `unoccluded_viewport_size()` (already in zoomed view points) so phones
-    // rotated to landscape (`932×430`) stay narrow at full width and `resizes-content` tablet
-    // keyboards never flip wide -> narrow mid-typing.
+    // height subscription so short desktop windows never rebuild per pixel). Web touch viewports
+    // read Rune's pre-keyboard `unoccluded_viewport_size()` (already in zoomed view points) so
+    // rotated phones (`932×430`) stay narrow; native desktop omits the height check because
+    // Windows leaves `unoccluded_viewport_size()` equal to the live window size, so a docked touch
+    // keyboard shrinking height below 500 pt must not collapse Sidebar layout into narrow mode.
     let was_narrow = s.layout.narrow.is_narrow();
-    let measured = if touch {
+    let measured = if cfg!(target_arch = "wasm32") && touch {
         let (uw, uh) = cx.unoccluded_viewport_size();
         if uw.is_finite() && uw > 0.0 { s.layout.narrow.measure_viewport(uw, uh, true) } else { was_narrow }
     } else {
@@ -201,7 +202,7 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
             mac_titlebar(layout, zoom, chrome().bottom)
         });
     } else {
-        cx.titlebar_height(titlebar_height(zoom));
+        cx.titlebar_height(layout_titlebar_height(layout, zoom));
     }
     // A system contrast theme draws them in its text colour, as Desktop's `window-text` (opencode#65324).
     cx.caption_color(if p.forced { p.text } else { caption_color(p.bg_deep) });
@@ -240,8 +241,8 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
             cx.time_scale(crate::knobs::time_scale(s));
             crate::stories::page(s, p, st)
         }
-        None if s.window.is_settings() => settings_window::shell(s, cx),
-        None if crate::servers::connect_screen::should_show(s) => crate::servers::connect_screen::view(s, p, cx),
+        None if s.window.is_settings() => { clear_rendered_dock(s); settings_window::shell(s, cx) }
+        None if crate::servers::connect_screen::should_show(s) => { clear_rendered_dock(s); crate::servers::connect_screen::view(s, p, cx) }
         None => shell(s, cx, zoom),
     };
     inner = inner
@@ -285,10 +286,12 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
             let plugin_before = crate::plugin_host::epoch();
             let was_blurred = rune::Tracked::untracked(&s.plugins).window_blurred.replace(!focused);
             let mut changed = false;
-            if !focused {
+            if focused {
+                crate::rune_mcp::on_active(s);
+            } else {
                 #[cfg(not(target_arch = "wasm32"))]
                 crate::dictation::window_left(s, false, tx);
-                changed |= crate::key_sequence::disarm_leader(s, tx) | crate::panels::disarm_close_guard(s);
+                changed |= crate::key_sequence::disarm_on_blur(s, tx) | crate::panels::disarm_close_guard(s);
                 crate::tabs::navigation::cancel(s);
                 *crate::shell::navigation::state(s).deferred_focus.borrow_mut() = crate::shell::navigation::DeferredFocus::Idle;
                 #[cfg(not(target_arch = "wasm32"))]
@@ -416,6 +419,10 @@ pub(crate) fn session_timeline_visible(s: &App) -> bool {
     !s.loading_session(id) && s.displayed_session(id) == Some(id.as_str())
 }
 
+fn clear_rendered_dock(s: &App) {
+    if let Some(d) = s.kernel.slots.try_untracked(&crate::question::QUESTION) { d.clear_rendered(); }
+}
+
 fn shell(s: &App, cx: &mut Cx<App>, zoom: f32) -> El {
     let p = &pal(s.dark(cx));
     cx.time_scale(crate::knobs::time_scale(s));
@@ -531,11 +538,19 @@ fn shell(s: &App, cx: &mut Cx<App>, zoom: f32) -> El {
         .grow(1.0)
         .shrink()
         .min_h(0.0);
+    let panel_body = if let Some(tab_key) = active_main_tab_key(s) {
+        panel_body.role("tabpanel").labelled_by(tab_key)
+    } else {
+        panel_body
+    };
     let panel_body = if panel_soft_clip {
         panel_body.clip_soft(0.0)
     } else {
         panel_body.clip_corners([top_r, top_r, bot_r, bot_r])
     };
+    if s.settings_open() || !matches!(*s.route, Route::Session { .. }) {
+        clear_rendered_dock(s);
+    }
     let panel_body = draft_handoff(s, panel_body)
         .child(if s.settings_open() { settings_region(s, p, settings_sz) } else { match &*s.route {
             Route::Home if home_needs_panel => home_region(
@@ -580,20 +595,6 @@ fn shell(s: &App, cx: &mut Cx<App>, zoom: f32) -> El {
         // rather than on them, and its menu opens.
         .children(sidebar::peek(s))
         .child(sidebar_region(s, p))
-        // Toggle review comes next, before the page (`screen.tsx`: its `z-30` row ahead of the
-        // chat panel), and paints over the page and the panels after it.
-        // It is drawn at the window's level over the session header's slot, and Desktop's is inside the
-        // header (`message-timeline.tsx:644`), inside the timeline's scroll bar hover target: the
-        // pointer on it shows the timeline's thumb, as the pointer on the header does.
-        .children(crate::panels::view::side_toggle(s, p).map(|toggle| {
-            let toggle = match s.active_session_id() {
-                Some(id) if !crate::panels::view::toggle_in_strip(s) => {
-                    rune_kit::ScrollBar::scroll_bar_hover(toggle, &format!("scroll-{id}"))
-                }
-                _ => toggle,
-            };
-            toggle.paint_order(1).paint_contained(main)
-        }))
         // `paint_contained` establishes its children's pixel grid. The painted frame is
         // itself inside <main> (shell.tsx:304), not the element establishing containment.
         // Keep its ring, shadow and clip on the same grid as the content they surround.
@@ -606,12 +607,33 @@ fn shell(s: &App, cx: &mut Cx<App>, zoom: f32) -> El {
             }
             col().key("main-content").grow(1.0).min_w(0.0).h_full().paint_contained(main).child(panel).child(bottom_spacer)
         })
+        // Toggle review is pinned at the header's trailing edge and painted via `paint_order(1)`;
+        // placing it after `main-content` keeps it out of Tab order ahead of left-side header
+        // controls while leaving layout, stacking, and scroll-bar hover targeting unchanged.
+        .children(crate::panels::view::side_toggle(s, p).map(|toggle| {
+            let toggle = match s.active_session_id() {
+                Some(id) if !crate::panels::view::toggle_in_strip(s) => {
+                    rune_kit::ScrollBar::scroll_bar_hover(toggle, &format!("scroll-{id}"))
+                }
+                _ => toggle,
+            };
+            toggle.paint_order(1).paint_contained(main)
+        }))
         .child(crate::panels::view::side_region(s, p, win_w, bottom_reserve, main, cx));
     let live_main_w = open && sidebar_dragging && measured_w > 0.0;
     if let Some(dock) = dock {
         // Keep pin/motion/paint_contained on a thin wrapper so `bottom-dock`'s `region_with`
         // placeholder stays unmodified for Rune's `same_root_el` flattened-node reuse.
-        let wrap = col().key("bottom-dock-wrap").motion(crate::panels::view::SIDE_SPRING).paint_contained(main).child(dock);
+        let wrap_spring = if sw {
+            Spring::NONE
+        } else {
+            crate::panels::view::SIDE_SPRING
+        };
+        let wrap = col()
+            .key("bottom-dock-wrap")
+            .motion(wrap_spring)
+            .paint_contained(main)
+            .child(dock);
         root = root.child(pin_to_main(s, wrap, live_main_w, measured_w, w, None, 0.0));
     }
     // A plugin's cover over a tab whose server isn't ready (`PluginServerCover`): the whole main
@@ -631,22 +653,22 @@ fn shell(s: &App, cx: &mut Cx<App>, zoom: f32) -> El {
     if side_tabs && chrome().sidebar_header() {
         root = root.child(sidebar_toggle(s, p, *s.sidebar_open, w));
     }
-    let foot_clear = sb.foot_clear;
+    let foot_clear = safe_area::shell_foot_clear(sb.foot_clear, kb, chrome(), cx);
     // Full-width row hosting `window-main` + optional `window.right` below the pinned titlebar band.
     // `window-main` MUST omit `.w_full()`: in Taffy an explicit `width: 100%` inside a flex row
     // pushes `plugin-window-right` off-screen.
-    let mut body = row().key("window-body").w_full().grow(1.0).min_h(0.0);
-    // Desktop keeps its route history in memory (`titlebar.tsx:206-213`, UP-116 #65129), so mouse
-    // Back/Forward side buttons step it on release; wasm32 lets the host browser traverse its own.
+    let mut body = sidebar::track_peek(s, row().key("window-body").w_full().grow(1.0).min_h(0.0));
+    // Desktop keeps its route history in memory (`titlebar.tsx:206-213`, UP-116 #65129); mouse
+    // Back/Forward side buttons step it on button-down via `on_button` (Rune exposes no release
+    // handler for extra buttons, and `on_button` avoids exposing a no-op `AXPress`/`Invoke`
+    // action). wasm32 lets the host browser traverse its own.
     #[cfg(not(target_arch = "wasm32"))]
     {
-        body = body
-            .pointer_buttons([rune::PointerButton::Back, rune::PointerButton::Forward])
-            .on_background_press(|s: &mut App, tx: &mut Tx| match tx.button() {
-                rune::PointerButton::Back => { s.navigate(false, tx); }
-                rune::PointerButton::Forward => { s.navigate(true, tx); }
-                _ => {}
-            });
+        body = body.on_button(|s: &mut App, button, tx| match button {
+            rune::PointerButton::Back => s.navigate(false, tx),
+            rune::PointerButton::Forward => s.navigate(true, tx),
+            _ => false,
+        });
     }
     body = body
         .children(band_below)
@@ -655,7 +677,7 @@ fn shell(s: &App, cx: &mut Cx<App>, zoom: f32) -> El {
         // edges so LTR right-edge and RTL mirrored left-edge controls are never overlapped.
         .child({
             let (left, right) = chrome().physical_chrome_insets();
-            el().key("drag-inset").pin(Some(left), Some(0.0), Some(right), None).h(chrome().chrome_top()).window_drag().unmirrored()
+            el().key("drag-inset").pin(Some(left), Some(0.0), Some(right), None).h(chrome().chrome_top()).window_drag_thresholded().unmirrored()
         })
         // The titlebar row before the page, as in Desktop's DOM, so Tab reaches it first.
         .children(band)
@@ -737,4 +759,32 @@ pub(crate) fn project_or_dir(project: Option<&model::Project>, dir: &str) -> Str
         return opencode_i18n::t!("navigation.section.noProject").to_owned();
     }
     project.map(|p| p.name.clone()).unwrap_or_else(|| opencode_kit::path::basename(dir).to_owned())
+}
+
+/// Key of the currently active visible main tab for `panel-body`'s `aria-labelledby`, or `None`
+/// when Settings covers the page, the window is narrow, or the active sidebar tablist is absent.
+fn active_main_tab_key(s: &App) -> Option<String> {
+    if s.settings_open() || s.narrow() {
+        return None;
+    }
+    let side = s.shows_sidebar();
+    if side
+        && ((!*s.sidebar_open && !s.peek_state().open())
+            || s.nav_surface() != crate::tabs::actions::NavSurface::Tabs)
+    {
+        return None;
+    }
+    if let Route::Session { server, id } = &*s.route {
+        let root = s.root_of(id);
+        if crate::tabs::pins::is_visible_pin(s, server, root) {
+            let prefix = if side { "pin-" } else { "pin-h-" };
+            return Some(format!("{prefix}{}\0{root}", server.as_str()));
+        }
+    }
+    let uid = s.current_tab_str()?;
+    if side {
+        crate::tabs::sections::is_tab_visible(s, uid).then(|| format!("sec-tab-{uid}"))
+    } else {
+        Some(format!("t-{uid}"))
+    }
 }

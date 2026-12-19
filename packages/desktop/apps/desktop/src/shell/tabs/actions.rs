@@ -315,13 +315,16 @@ impl App {
     }
 
     pub(crate) fn status_from_marks(&self, id: &str, marks: crate::session::meta::status::Marks) -> Option<TabStatus> {
+        let open = matches!(&*self.route, Route::Session { server, id: open } if server == crate::servers::runtime::active(self) && open == id);
+        self.status_from_marks_as(id, marks, open)
+    }
+
+    /// Session `id`'s mark as if it were open or not (`open`), whatever the route.
+    pub(crate) fn status_from_marks_as(&self, id: &str, marks: crate::session::meta::status::Marks, open: bool) -> Option<TabStatus> {
         if marks.busy {
             return Some(TabStatus::Busy);
         }
-        let here = crate::servers::runtime::active(self);
-        if matches!(&*self.route, Route::Session { server, id: open } if server == here && open == id)
-            && !crate::session_menu::unread::manual(self, here, id)
-        {
+        if open && !crate::session_menu::unread::manual(self, crate::servers::runtime::active(self), id) {
             return None;
         }
         if marks.attention {
@@ -733,7 +736,7 @@ impl App {
         }
     }
 
-    fn forget_draft_history(&mut self, draft: &str) {
+    pub(crate) fn forget_draft_history(&mut self, draft: &str) {
         self.sync_history();
         self.nav.forget(|p| matches!(&p.route, Route::Draft(id) if id == draft));
     }
@@ -776,7 +779,7 @@ impl App {
         let order = match self.nav_surface() {
             NavSurface::Sessions => crate::shell::navigation::list::visible_uids(self),
             NavSurface::Tabs => crate::shell::navigation::tabs::visible_uids(self),
-            NavSurface::Narrow => self.tabs.iter().filter(|t| self.tab_in_strip(t)).map(Tab::uid).collect(),
+            NavSurface::Narrow => crate::shell::narrow::nav_order(self),
         };
         crate::tabs::strip_motion::without_closing(self, order)
     }

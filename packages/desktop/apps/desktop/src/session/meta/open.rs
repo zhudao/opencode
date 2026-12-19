@@ -188,6 +188,12 @@ fn apply_side_effects_effect(s: &mut App, effect: SideEffectsEffect, tx: &mut Tx
     }
 }
 
+/// Whether the open page came from a held key's repeats (`OpenMode::RapidRepeat`) that haven't
+/// settled yet.
+pub(crate) fn repeating(s: &App) -> bool {
+    matches!(s.kernel.slots.untracked(&PENDING_SIDE_EFFECTS), PendingRouteSideEffects::Armed { .. })
+}
+
 /// Whether background route side effects are currently deferred for `(server, session)`.
 pub(crate) fn is_side_effects_armed(
     s: &App,
@@ -382,7 +388,9 @@ impl App {
                 *self.opening = None;
                 self.open_with_mode(id, OpenCommit::Settle, mode, PageLoad::Done, left_settings, tx);
                 self.open_page(id, tx);
-                self.land_place(id, tx);
+                if rune::Tracked::untracked(&self.timeline_fx.ends).due(id) {
+                    self.land_place(id, tx);
+                }
             } else {
                 *self.opening = None;
                 self.open_with_mode(id, OpenCommit::Settle, mode, PageLoad::Deferred, left_settings, tx);
@@ -395,7 +403,9 @@ impl App {
                 self.open_page(id, tx);
             }
             // Its place comes back now if its row is here, else when a page brings it.
-            self.land_place(id, tx);
+            if rune::Tracked::untracked(&self.timeline_fx.ends).due(id) {
+                self.land_place(id, tx);
+            }
         }
     }
 
@@ -471,7 +481,9 @@ impl App {
         crate::pill_menu::dismiss(self);
         if route_changed {
             // Read scrolled up, it comes back where it was read; otherwise on its end.
-            self.timeline_fx.ends.reopen(id);
+            if !rune::Tracked::untracked(&self.timeline_fx.ends).try_reopen_at_end(id) {
+                self.timeline_fx.ends.reopen(id);
+            }
             *self.route = target_route;
             crate::surfaces::split::on_navigation(self);
             let side = self.kernel.slots.untracked(&crate::panels::SIDE);
@@ -623,7 +635,7 @@ impl App {
                 if self.opening.is_some() {
                     tx.wake_after(std::time::Duration::from_millis(150));
                 }
-            } else {
+            } else if rune::Tracked::untracked(&self.timeline_fx.ends).due(id) {
                 self.land_place(id, tx);
             }
         }

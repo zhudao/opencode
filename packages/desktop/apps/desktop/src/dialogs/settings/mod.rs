@@ -23,9 +23,9 @@ use opencode_kit::servers::ServerKey;
 use opencode_servers::ServerConn;
 use opencode_servers::plugin_server::{PluginStage, PluginStatus};
 use opencode_kit::wire_error::WireError;
+use opencode_pickers::Model;
 use rune::{El, Tx};
 use session_view::palette::Pal;
-use session_view::pickers::Model;
 
 use crate::App;
 use crate::pickers::PickerHost as _;
@@ -294,6 +294,10 @@ impl SettingsHost for App {
         crate::sounds::play(id);
     }
 
+    fn request_notification_permission(&mut self) {
+        crate::notifications::request_permission();
+    }
+
     fn developer_section(&self, p: &Pal) -> Option<El> {
         split::developer_section(self, p)
     }
@@ -389,6 +393,7 @@ impl SettingsHost for App {
                 title: c.title.to_owned(),
                 section: c.section,
                 chord: c.chord,
+                keybind: c.keybind,
                 has_keys: c.keys.is_some(),
                 follows: c.follows,
             })
@@ -510,7 +515,7 @@ impl SettingsHost for App {
     }
 
     fn is_server_listed(&self, key: &ServerKey) -> bool {
-        crate::servers::runtime::listed().iter().any(|l| l.key == *key)
+        crate::servers::runtime::with_runtime_listed(|l, _| l.iter().any(|e| e.key == *key))
     }
 
     fn retry_server_health(&mut self, tx: &mut Tx) -> Option<u64> {
@@ -650,7 +655,11 @@ pub(super) fn restore_focus_after_settings_close_app(s: &mut App, tx: &mut Tx) {
     if s.window.focused {
         crate::notifications::seen_routed(s);
     }
-    if s.has_composer() && crate::auto_focus_composer(tx) {
+    if let Some(focus) = s.kernel.overlays.take_dismissed_focus(crate::settings::OVERLAY_ID)
+        && focus != "prompt"
+    {
+        tx.return_focus(focus, tx.focus_visible());
+    } else if s.has_composer() && crate::auto_focus_composer(tx) {
         s.composer.focused = true;
     } else {
         tx.blur();

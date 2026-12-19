@@ -35,6 +35,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static ZSTD_DECOMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
         const { std::cell::RefCell::new(None) };
+    static ZSTD_STREAM_DECODER: std::cell::RefCell<Option<zstd::stream::raw::Decoder<'static>>> =
+        const { std::cell::RefCell::new(None) };
     static ZSTD_OUT_SCRATCH: std::cell::RefCell<Vec<u8>> =
         const { std::cell::RefCell::new(Vec::new()) };
     static PREVIEW_RAW_SCRATCH: std::cell::RefCell<Vec<u8>> =
@@ -100,9 +102,11 @@ fn release_tls_buf(key: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8
     .ok();
 }
 
-/// Drops this thread's cached libzstd compression/decompression contexts (`~670 KiB+` C `malloc`
-/// per thread) and bounded preview/zstd TLS scratch buffers so idle UI and background worker
-/// threads release them back to the OS; subsequent operations recreate them lazily on demand.
+/// Drops this thread's cached libzstd compression, bulk decompression, and optional streaming
+/// prefix decoder contexts (`ZSTD_COMPRESSOR`, `ZSTD_DECOMPRESSOR`, and `ZSTD_STREAM_DECODER`,
+/// each reset to `None` / `0 B` on rest; `~670 KiB+` C `malloc` per thread when active) and
+/// bounded preview/zstd TLS scratch buffers so idle UI and background worker threads release them
+/// back to the OS; subsequent operations recreate them lazily on demand.
 pub fn release_tls_zstd_contexts() {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -120,24 +124,16 @@ pub fn release_tls_zstd_contexts() {
                 }
             })
             .ok();
+        ZSTD_STREAM_DECODER
+            .try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    *slot = None;
+                }
+            })
+            .ok();
         release_tls_buf(&ZSTD_OUT_SCRATCH);
         release_tls_buf(&PREVIEW_RAW_SCRATCH);
     }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn compress_raw(bytes: &[u8]) -> Option<Vec<u8>> {
-    ZSTD_COMPRESSOR
-        .try_with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut() {
-                if slot.is_none() {
-                    *slot = Some(zstd::bulk::Compressor::new(1).ok()?);
-                }
-                return slot.as_mut()?.compress(bytes).ok();
-            }
-            zstd::bulk::compress(bytes, 1).ok()
-        })
-        .unwrap_or_else(|_| zstd::bulk::compress(bytes, 1).ok())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -155,25 +151,26 @@ fn decompress_raw(data: &[u8], raw_len: usize) -> Option<Vec<u8>> {
         .unwrap_or_else(|_| zstd::bulk::decompress(data, raw_len).ok())
 }
 
-fn compress_if_smaller_min(bytes: &[u8], min_bytes: usize) -> Option<Vec<u8>> {
+fn compress_arc_if_smaller_min(bytes: &[u8], min_bytes: usize) -> Option<Arc<[u8]>> {
     if bytes.len() < min_bytes {
         return None;
     }
     let max_compressed = ((bytes.len() as u64) * 7 / 8) as usize;
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let compressed = compress_raw(bytes)?;
-        (compressed.len() < max_compressed).then_some(compressed)
+        ColdStr::with_zstd_compressed_tls(bytes, |c| {
+            (c.len() < max_compressed).then(|| Arc::<[u8]>::from(c))
+        })?
     }
     #[cfg(target_arch = "wasm32")]
     {
         let compressed = rune_deflate::compress_raw(bytes, 1);
-        (compressed.len() < max_compressed).then_some(compressed)
+        (compressed.len() < max_compressed).then(|| Arc::<[u8]>::from(compressed))
     }
 }
 
-fn compress_if_smaller(bytes: &[u8]) -> Option<Vec<u8>> {
-    compress_if_smaller_min(bytes, COLD_STR_MIN_BYTES)
+fn compress_arc_if_smaller(bytes: &[u8]) -> Option<Arc<[u8]>> {
+    compress_arc_if_smaller_min(bytes, COLD_STR_MIN_BYTES)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -210,12 +207,62 @@ fn utf8_prefix(out: Vec<u8>) -> Option<String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn decompress_prefix(data: &[u8], max_bytes: usize) -> Option<String> {
+fn decompress_prefix_with(
+    dec: &mut zstd::stream::raw::Decoder<'_>,
+    data: &[u8],
+    max_bytes: usize,
+) -> Option<String> {
+    use zstd::stream::raw::{InBuffer, Operation as _, OutBuffer};
+
+    // Reset session state without freeing libzstd's context or internal buffers; this also clears
+    // any unfinished prefix frame or prior decode error on the cached decoder.
+    dec.reinit().ok()?;
+    let mut out = Vec::with_capacity(max_bytes.min(8192));
+    let mut input = InBuffer::around(data);
+    let mut buf = [0u8; 4096];
+    while out.len() < max_bytes {
+        let want = (max_bytes - out.len()).min(buf.len());
+        let before_in = input.pos();
+        let (status, written) = {
+            let mut output = OutBuffer::around(&mut buf[..want]);
+            let status = dec.run(&mut input, &mut output).ok()?;
+            (status, output.pos())
+        };
+        if written > 0 {
+            out.extend_from_slice(&buf[..written]);
+        }
+        if status == 0 {
+            break;
+        }
+        if input.pos() == before_in && written == 0 {
+            return None;
+        }
+    }
+    utf8_prefix(out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decompress_prefix_fallback(data: &[u8], max_bytes: usize) -> Option<String> {
     use std::io::Read as _;
     let mut out = Vec::with_capacity(max_bytes.min(8192));
     let dec = zstd::stream::read::Decoder::with_buffer(data).ok()?;
     dec.take(max_bytes as u64).read_to_end(&mut out).ok()?;
     utf8_prefix(out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decompress_prefix(data: &[u8], max_bytes: usize) -> Option<String> {
+    ZSTD_STREAM_DECODER
+        .try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                if slot.is_none() {
+                    *slot = Some(zstd::stream::raw::Decoder::new().ok()?);
+                }
+                return decompress_prefix_with(slot.as_mut()?, data, max_bytes);
+            }
+            decompress_prefix_fallback(data, max_bytes)
+        })
+        .unwrap_or_else(|_| decompress_prefix_fallback(data, max_bytes))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -369,9 +416,9 @@ impl ColdStr {
             return Self::Plain(Arc::from(s));
         }
         if let Ok(raw_len) = u32::try_from(s.len())
-            && let Some(c) = compress_if_smaller_min(s.as_bytes(), min_bytes)
+            && let Some(data) = compress_arc_if_smaller_min(s.as_bytes(), min_bytes)
         {
-            return Self::Compressed { raw_len, data: Arc::from(c) };
+            return Self::Compressed { raw_len, data };
         }
         Self::Incompressible(Arc::from(s))
     }
@@ -388,9 +435,9 @@ impl ColdStr {
             return Self::Plain(shared_raw_json(s));
         }
         if let Ok(raw_len) = u32::try_from(s.len())
-            && let Some(c) = compress_if_smaller(s.as_bytes())
+            && let Some(data) = compress_arc_if_smaller(s.as_bytes())
         {
-            return Self::Compressed { raw_len, data: Arc::from(c) };
+            return Self::Compressed { raw_len, data };
         }
         Self::Incompressible(shared_raw_json(s))
     }
@@ -410,9 +457,9 @@ impl ColdStr {
             return false;
         }
         if let Ok(raw_len) = u32::try_from(s.len())
-            && let Some(c) = compress_if_smaller(s.as_bytes())
+            && let Some(data) = compress_arc_if_smaller(s.as_bytes())
         {
-            *self = Self::Compressed { raw_len, data: Arc::from(c) };
+            *self = Self::Compressed { raw_len, data };
             return true;
         }
         let arc = match std::mem::replace(self, Self::Empty) {

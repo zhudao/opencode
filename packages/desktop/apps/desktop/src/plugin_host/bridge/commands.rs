@@ -11,6 +11,7 @@ use opencode_plugin_runtime::js::{
     Data, HostCtx, JsError, JsFn, JsResult, Val, arg_opt_str, arg_u64, arg_val, json_to_data, map,
 };
 use rune::{KeyEvent, Keybind, Tx};
+use rustc_hash::FxHashMap;
 use crate::plugin_host::{LiveVm, runtime::engine};
 
 mod menus;
@@ -143,29 +144,65 @@ pub fn offered(app: &App, c: &Cmd) -> bool {
     c.enabled && (!c.needs_session || app.active_session_id().is_some())
 }
 
+/// Outcome of dispatching a plugin command or slash command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlashRun {
+    /// Executed synchronously without declining or failing.
+    Ran,
+    /// Queued on `wasm32` while the owning plugin finishes loading.
+    Queued,
+    /// Matched an offered command, but synchronous execution declined or failed.
+    Failed,
+    /// No matching, offered, runnable command was found.
+    NotHandled,
+}
+
 /// Runs plugin command `id` with `input`; false when there is none, it is off, or it declined
-/// (synchronously returned `false`).
+/// or failed synchronously.
 pub fn run(app: &mut App, id: &str, input: Option<&str>, tx: &mut Tx) -> bool {
+    matches!(run_with_on_ran(app, id, input, None, tx, None), SlashRun::Ran | SlashRun::Queued)
+}
+
+/// Runs plugin command `id` with `input`, returning the exact [`SlashRun`] outcome and invoking
+/// `on_ran` only once synchronous execution succeeds (including after `wasm32` cold-load replay).
+/// When `restore_input` is `Some`, `wasm32` cold-load cancellation/failure restores that
+/// unexpanded text instead of `input` (avoiding duplicating preserved composer attachments).
+pub(in crate::plugin_host) fn run_with_on_ran(
+    app: &mut App,
+    id: &str,
+    input: Option<&str>,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
+    restore_input: Option<&str>,
+    tx: &mut Tx,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
+    mut on_ran: Option<Box<dyn FnOnce(&mut App) + 'static>>,
+) -> SlashRun {
     // The palette's and Settings' Check for Updates run the host's own check with its progress
     // toast, as the app menu's does, without waking `updater`'s VM.
     if id == "updater.check" && services::app::channel() != opencode_plugin_spec::Channel::Beta && crate::updater::shared_enabled() {
         crate::updater::check_with_dialog(app);
         // Its toast shows in this frame, not at the worker's next wake.
         tx.animated();
-        return true;
+        if let Some(cb) = on_ran { cb(app); }
+        return SlashRun::Ran;
     }
     #[cfg(target_arch = "wasm32")] let wake_owner = crate::plugin_host::runtime::psbc_web::command_owner_before_wake(app, id);
     crate::plugin_host::runtime::boot::adopt_later_for_command(app, id);
     dormant::wake_owners(app, |c| c.commands.iter().any(|c| c.key == id));
-    #[cfg(target_arch = "wasm32")] if crate::plugin_host::runtime::psbc_web::queue_command_if_loading(app, wake_owner, id, input) { return true; }
+    #[cfg(target_arch = "wasm32")] if crate::plugin_host::runtime::psbc_web::queue_command_if_loading(app, wake_owner, id, input, restore_input, &mut on_ran) { return SlashRun::Queued; }
     if !all(app).iter().any(|c| c.id == id && offered(app, c)) {
-        return false;
+        return SlashRun::NotHandled;
     }
     let Some((i, f)) = app.plugins.running().find_map(|(i, p)| Some((i, p.half.contribs.borrow().commands.iter().find(|c| c.key == id)?.f("run")?.clone()))) else {
-        return false;
+        return SlashRun::NotHandled;
     };
     dormant::note_in_use(app, &app.plugins.list[i].manifest.id);
-    engine::ready(app).is_some_and(|e| (e.run_command_fn)(app, i, &f, input, tx))
+    if engine::ready(app).is_some_and(|e| (e.run_command_fn)(app, i, &f, input, tx)) {
+        if let Some(cb) = on_ran { cb(app); }
+        SlashRun::Ran
+    } else {
+        SlashRun::Failed
+    }
 }
 
 pub(in crate::plugin_host) fn run_fn_impl(app: &mut App, i: usize, f: &JsFn, input: Option<&str>, tx: &mut Tx) -> bool {
@@ -174,11 +211,11 @@ pub(in crate::plugin_host) fn run_fn_impl(app: &mut App, i: usize, f: &JsFn, inp
     struct RestoreDeclined(bool);
     impl Drop for RestoreDeclined { fn drop(&mut self) { DECLINED.set(self.0); } }
     let restore = RestoreDeclined(DECLINED.replace(false));
-    cx::enter(app, || script.spawn_fn_with(&wrap, |ctx| vec![f.val(ctx), input.map_or(Val::UNDEFINED, |s| ctx.new_str(s))], Some(&mut *tx)).ok());
+    let spawned = cx::enter(app, || script.spawn_fn_with(&wrap, |ctx| [f.val(ctx), input.map_or(Val::UNDEFINED, |s| ctx.new_str(s))], Some(&mut *tx))).is_ok();
     let declined = DECLINED.get();
     drop(restore);
     super::requests::carry_out(app, tx);
-    !declined
+    spawned && !declined
 }
 
 thread_local! {
@@ -202,16 +239,17 @@ struct ToolScopeEntry {
 #[derive(Default)]
 struct ToolScopeState {
     active: Vec<u64>,
-    in_flight: HashMap<u64, ToolScopeEntry>,
+    in_flight: FxHashMap<u64, ToolScopeEntry>,
 }
 
 #[derive(Clone, Default)]
 struct ToolScopes(Rc<RefCell<ToolScopeState>>);
 
-/// Runs a command and notes whether it synchronously returned `false`.
+/// Runs a command and notes whether it synchronously returned `false` or threw.
 const COMMAND_JS: &str = r#"return (function(declined) {
   return function(f, input) {
-    const answer = f(input);
+    let answer;
+    try { answer = f(input); } catch (err) { declined(); throw err; }
     if (answer === false) declined();
     return answer;
   };
@@ -416,6 +454,9 @@ pub fn expire_calls(app: &mut App, tx: &mut Tx) -> bool {
 
 /// Whether plugin command `c`'s effective keybind (Settings › Shortcuts override, else default) matches `ev`.
 fn effective_keybind_matches(c: &Cmd, ev: &KeyEvent, tx: &Tx) -> bool {
+    if crate::keymap::types_plain_text_in_field(ev, tx) {
+        return false;
+    }
     crate::keymap::overrides::command(c.id).as_deref().or(c.keybind.as_ref()).is_some_and(|k| k.matches_tx(ev, tx))
 }
 
@@ -430,7 +471,7 @@ fn run_matching_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx, extra: impl Fn(&C
 
 /// A plugin command's keybind.
 pub fn key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if matches!(ev.key, rune::Key::Modifier { .. }) {
+    if matches!(ev.key, rune::Key::Modifier { .. }) || crate::keymap::types_plain_text_in_field(ev, tx) {
         return false;
     }
     crate::plugin_host::runtime::boot::adopt_later_for_key(app, ev, tx);
@@ -544,7 +585,7 @@ pub(in crate::plugin_host) fn run_mcp_call_impl(app: &mut App, i: usize, f: &JsF
     let id = app.plugins.next_mcp_call.get() + 1;
     app.plugins.next_mcp_call.set(id);
     app.plugins.mcp_calls.borrow_mut().insert(id, (call, rune::time::Instant::now() + TOOL_TIMEOUT));
-    let spawn_res = cx::enter(app, || script.spawn_fn_with(&wrap, move |ctx| vec![f.val(ctx), Val::num(id as f64), input.to_val(ctx), context.to_val(ctx), ctx.new_str(session), ctx.new_str(&caller)], Some(&mut *tx)));
+    let spawn_res = cx::enter(app, || script.spawn_fn_with(&wrap, move |ctx| [f.val(ctx), Val::num(id as f64), input.to_val(ctx), context.to_val(ctx), ctx.new_str(session), ctx.new_str(&caller)], Some(&mut *tx)));
     if let Err(e) = spawn_res && let Some((call, _)) = app.plugins.mcp_calls.borrow_mut().remove(&id) { call.respond(McpResult::error(e.message)); }
     super::requests::carry_out(app, tx);
     expire_calls(app, tx);
@@ -641,9 +682,26 @@ pub fn run_menubar(app: &mut App, key: &str, tx: &mut Tx) -> bool {
     true
 }
 
-/// Runs plugin command `id` (`<plugin>.<command>`); false when it declined or is gone.
+/// Runs plugin command `id` (`<plugin>.<command>`); false when it declined, failed, or is gone.
 pub fn run_command(app: &mut App, id: &str, tx: &mut Tx) -> bool { run(app, id, None, tx) }
-pub fn run_slash(app: &mut App, id: &str, input: &str, tx: &mut Tx) -> bool { run(app, id, Some(input), tx) }
+/// Runs plugin slash command `id` with `input`, returning its exact [`SlashRun`] outcome.
+pub fn run_slash(app: &mut App, id: &str, input: &str, tx: &mut Tx) -> SlashRun {
+    run_with_on_ran(app, id, Some(input), None, tx, None)
+}
+/// Runs plugin slash command `id` with `input`, invoking `on_ran` only once execution succeeds
+/// (immediately on synchronous success, or after replay if queued while loading on `wasm32`).
+/// When `restore_input` is `Some`, queued `wasm32` cancellation/failure restores that original
+/// unexpanded text instead of `input`.
+pub fn run_slash_then(
+    app: &mut App,
+    id: &str,
+    input: &str,
+    restore_input: Option<&str>,
+    tx: &mut Tx,
+    on_ran: impl FnOnce(&mut App) + 'static,
+) -> SlashRun {
+    run_with_on_ran(app, id, Some(input), restore_input, tx, Some(Box::new(on_ran)))
+}
 
 /// One plugin command the composer's `/` offers: hidden ones too (`/btw`), while enabled.
 pub struct SlashCommand {
@@ -675,6 +733,7 @@ pub fn commands(app: &App, only_offered: bool) -> Vec<(Option<i64>, crate::comma
                 complete: None,
                 keys: None,
                 chord: c.keybind.as_ref().and_then(|k| k.chords().first().copied()),
+                keybind: c.keybind,
                 section: c.section,
                 hidden: c.hidden,
                 follows: c.follows,
