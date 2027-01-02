@@ -17,7 +17,7 @@ export type ServerInfo = {
   relays?: Array<string> | undefined
 }
 
-export type PairingCode = { code: string; expires_in: number; id?: string | undefined; words?: boolean | undefined }
+export type PairingCode = { code: string; expires_in: number; id?: string | undefined }
 
 export type PairingSession = { token: string }
 
@@ -487,19 +487,14 @@ export type ArtifactID = string
 
 export type ArtifactTime = { created: number; updated: number }
 
-export type DeviceKind = "worker" | "client" | "legacy"
-
 export type DeviceCapability = "client" | "worker"
 
 export type DeviceTransport =
   | { type: "p2p"; route?: { path: "direct" | "relayed"; rtt?: number } }
   | { type: "websocket" }
   | { type: "http" }
-  | { type: "blood-p2p"; route?: { path: "direct" | "relayed"; rtt: number } }
 
 export type MachineRefusal = { type: "protocol-mismatch"; worker: number; server: number } | { type: "protocol-error" }
-
-export type DeviceAddResult = { id: string; code: string; expires_in: number }
 
 export type DeviceSelfWorkerResult = {
   id: string
@@ -513,7 +508,9 @@ export type MachineVersion = string
 
 export type MachineUpdateState = "downloading" | "draining" | "restarting" | "up-to-date"
 
-export type DevicePairState = "pending" | "paired" | "cancelled" | "expired" | "guess_limit" | "policy"
+export type DevicePairResult = { id: string; code: string; expires: number }
+
+export type DevicePairState = "pending" | "paired" | "cancelled" | "expired" | "policy"
 
 export type DeviceFileTicket = { url: string; expires?: number | undefined }
 
@@ -1354,15 +1351,14 @@ export type ArtifactInfo = {
 export type DeviceSummary = {
   id: string
   name?: string | null | undefined
-  role: string
-  kind: DeviceKind
+  capabilities: Array<DeviceCapability>
   platform?: string | null | undefined
 }
 
 export type DeviceStatus =
   | { type: "unpaired" }
   | { type: "offline" }
-  | { type: "online"; os?: string; arch?: string; version?: string; connection?: DeviceTransport }
+  | { type: "online"; version?: string; connection?: DeviceTransport }
   | { type: "incompatible"; reason: MachineRefusal }
 
 export type DeviceUpdateResult = {
@@ -2828,10 +2824,8 @@ export type DevicePairStatus = { id: string; status: DevicePairState; device?: D
 export type DeviceInfo = {
   id: string
   name?: string | null | undefined
-  role: string
-  kind: DeviceKind
-  capabilities?: Array<DeviceCapability> | undefined
-  workerId?: string | null | undefined
+  capabilities: Array<DeviceCapability>
+  legacy?: boolean | undefined
   platform?: string | null | undefined
   pairedAt?: number | null | undefined
   lastSeen?: number | null | undefined
@@ -5703,10 +5697,6 @@ export type ExperimentalDeviceRemoveInput = { readonly id: string }
 
 export type ExperimentalDeviceRemoveOutput = void
 
-export type ExperimentalDeviceAddInput = { readonly name: string }
-
-export type ExperimentalDeviceAddOutput = { data: DeviceAddResult }["data"]
-
 export type ExperimentalDeviceSelfWorkerRegisterInput = {
   readonly key: string
   readonly name?: string | undefined
@@ -5724,6 +5714,13 @@ export type ExperimentalDeviceUpdateInput = {
 }
 
 export type ExperimentalDeviceUpdateOutput = { data: DeviceUpdateResult }["data"]
+
+export type ExperimentalPairCreateInput = {
+  readonly name?: string | undefined
+  readonly workerOnly?: boolean | undefined
+}
+
+export type ExperimentalPairCreateOutput = { data: DevicePairResult }["data"]
 
 export type ExperimentalPairCancelInput = { readonly id: string }
 

@@ -16270,95 +16270,6 @@
         "summary": "Remove a device"
       }
     },
-    "/api/experimental/device/add": {
-      "post": {
-        "tags": ["experimental"],
-        "operationId": "experimental.device.add",
-        "parameters": [],
-        "security": [],
-        "responses": {
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "data": {
-                      "$ref": "#/components/schemas/Device.AddResult"
-                    }
-                  },
-                  "required": ["data"],
-                  "additionalProperties": false
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "InvalidRequestError",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "UnauthorizedError",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "ForbiddenError",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ForbiddenErrorEncoded"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "ConflictError",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ConflictErrorEncoded"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "ServiceUnavailableError",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ServiceUnavailableErrorEncoded"
-                }
-              }
-            }
-          }
-        },
-        "description": "Create a short-lived, single-use four-word pairing code reserved for a worker with the given name. Behind the devices flag. Experimental: may change without compatibility guarantees.",
-        "summary": "Create pre-named worker pairing code",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/Device.AddPayload"
-              }
-            }
-          },
-          "required": true
-        }
-      }
-    },
     "/api/experimental/device/self/worker": {
       "post": {
         "tags": ["experimental"],
@@ -16599,6 +16510,95 @@
         }
       }
     },
+    "/api/experimental/pair": {
+      "post": {
+        "tags": ["experimental"],
+        "operationId": "experimental.pair.create",
+        "parameters": [],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Device.PairResult"
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForbiddenErrorEncoded"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "ConflictError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictErrorEncoded"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ServiceUnavailableError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceUnavailableErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Create a short-lived, single-use 22-character pairing token, optionally restricted to a worker or reserved for a worker with the given name. Behind the devices flag. Experimental: may change without compatibility guarantees.",
+        "summary": "Create a pairing code",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Device.PairPayload"
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
     "/api/experimental/pair/{id}": {
       "delete": {
         "tags": ["experimental"],
@@ -16735,7 +16735,7 @@
             }
           }
         },
-        "description": "Check whether a pairing invitation is still pending or has settled (paired, cancelled, expired, guess_limit, or policy), with the paired device summary when paired. Behind the devices flag. Experimental: may change without compatibility guarantees.",
+        "description": "Check whether a pairing invitation is still pending or has settled (paired, cancelled, expired, or policy), with the paired device summary when paired. Behind the devices flag. Experimental: may change without compatibility guarantees.",
         "summary": "Get pairing invitation status"
       }
     },
@@ -23574,34 +23574,6 @@
           }
         ]
       },
-      "Device.AddPayload": {
-        "type": "object",
-        "properties": {
-          "name": {
-            "type": "string"
-          }
-        },
-        "required": ["name"],
-        "additionalProperties": false
-      },
-      "Device.AddResult": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "code": {
-            "type": "string"
-          },
-          "expires_in": {
-            "type": "integer",
-            "minimum": -9007199254740991,
-            "maximum": 9007199254740991
-          }
-        },
-        "required": ["id", "code", "expires_in"],
-        "additionalProperties": false
-      },
       "Device.Capability": {
         "type": "string",
         "enum": ["client", "worker"]
@@ -23664,32 +23636,16 @@
               }
             ]
           },
-          "role": {
-            "type": "string"
-          },
-          "kind": {
-            "$ref": "#/components/schemas/Device.Kind"
-          },
           "capabilities": {
-            "anyOf": [
-              {
-                "type": "array",
-                "items": {
-                  "$ref": "#/components/schemas/Device.Capability"
-                }
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Device.Capability"
+            }
           },
-          "workerId": {
+          "legacy": {
             "anyOf": [
               {
-                "type": "string"
-              },
-              {
-                "type": "null"
+                "type": "boolean"
               },
               {
                 "type": "null"
@@ -23758,16 +23714,43 @@
             ]
           }
         },
-        "required": ["id", "role", "kind", "current", "status"],
+        "required": ["id", "capabilities", "current", "status"],
         "additionalProperties": false
       },
-      "Device.Kind": {
-        "type": "string",
-        "enum": ["worker", "client", "legacy"]
+      "Device.PairPayload": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "workerOnly": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Device.PairResult": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "expires": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991,
+            "description": "When the pairing code expires, in milliseconds since the Unix epoch."
+          }
+        },
+        "required": ["id", "code", "expires"],
+        "additionalProperties": false
       },
       "Device.PairState": {
         "type": "string",
-        "enum": ["pending", "paired", "cancelled", "expired", "guess_limit", "policy"]
+        "enum": ["pending", "paired", "cancelled", "expired", "policy"]
       },
       "Device.PairStatus": {
         "type": "object",
@@ -23864,12 +23847,6 @@
                 "type": "string",
                 "enum": ["online"]
               },
-              "os": {
-                "type": "string"
-              },
-              "arch": {
-                "type": "string"
-              },
               "version": {
                 "type": "string"
               },
@@ -23915,11 +23892,11 @@
               }
             ]
           },
-          "role": {
-            "type": "string"
-          },
-          "kind": {
-            "$ref": "#/components/schemas/Device.Kind"
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Device.Capability"
+            }
           },
           "platform": {
             "anyOf": [
@@ -23935,7 +23912,7 @@
             ]
           }
         },
-        "required": ["id", "role", "kind"],
+        "required": ["id", "capabilities"],
         "additionalProperties": false
       },
       "Device.Transport": {
@@ -23990,39 +23967,6 @@
               "type": {
                 "type": "string",
                 "enum": ["http"]
-              }
-            },
-            "required": ["type"],
-            "additionalProperties": false
-          },
-          {
-            "type": "object",
-            "properties": {
-              "type": {
-                "type": "string",
-                "enum": ["blood-p2p"]
-              },
-              "route": {
-                "type": "object",
-                "properties": {
-                  "path": {
-                    "type": "string",
-                    "enum": ["direct", "relayed"]
-                  },
-                  "rtt": {
-                    "anyOf": [
-                      {
-                        "type": "number"
-                      },
-                      {
-                        "type": "string",
-                        "enum": ["Infinity", "-Infinity", "NaN"]
-                      }
-                    ]
-                  }
-                },
-                "required": ["path", "rtt"],
-                "additionalProperties": false
               }
             },
             "required": ["type"],
@@ -28085,16 +28029,6 @@
             "anyOf": [
               {
                 "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "words": {
-            "anyOf": [
-              {
-                "type": "boolean"
               },
               {
                 "type": "null"

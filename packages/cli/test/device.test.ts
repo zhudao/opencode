@@ -46,28 +46,36 @@ describe("service URL classification", () => {
   })
 })
 
-describe("device commands", () => {
-  test("accept the global --server flag in any position and have no --replace or machine alias", async () => {
+describe("link commands", () => {
+  test("accept the global --server flag in any position and hide the deprecated pair alias", async () => {
     const url = "http://127.0.0.1:4096"
     const cases: ReadonlyArray<readonly [ReadonlyArray<string>, string, Option.Option<string>]> = [
-      [["device", "list", "--server", url], "list", Option.some(url)],
-      [["device", "--server", url, "add", "gpu"], "add", Option.some(url)],
-      [["--server", url, "device", "remove", "dev_1", "--yes"], "remove", Option.some(url)],
-      [["device", "list"], "list", Option.none()],
-      [["device", "update", "--all", "--server", url], "update", Option.some(url)],
-      [["device", "update", "gpu", "--to", "0.3.0", "--force", "--wait"], "update", Option.none()],
+      [["link"], "link", Option.none()],
+      [["link", "--server", url, "--name", "gpu"], "link", Option.some(url)],
+      [["pair", "--server", url, "--name", "gpu"], "pair", Option.some(url)],
+      [["link", "list", "--server", url], "list", Option.some(url)],
+      [["--server", url, "link", "remove", "dev_1", "--yes"], "remove", Option.some(url)],
+      [["link", "list"], "list", Option.none()],
+      [["link", "update", "--all", "--server", url], "update", Option.some(url)],
+      [["link", "update", "gpu", "--to", "0.3.0", "--force", "--wait"], "update", Option.none()],
     ]
 
     for (const [args, command, server] of cases) {
-      const result = await runDevice(args)
+      const result = await runLink(args)
       expect(result.ran).toEqual([command])
       expect(result.servers).toEqual([server])
     }
 
     expect("machine" in Commands.commands).toBe(false)
-    const addHelp = await renderHelp(["device", "add", "--help"])
-    expect(addHelp.exitCode).toBe(0)
-    expect(addHelp.stdout).not.toContain("--replace")
+    expect("device" in Commands.commands).toBe(false)
+    const [rootHelp, linkHelp] = await Promise.all([renderHelp(["--help"]), renderHelp(["link", "--help"])])
+    expect(rootHelp.exitCode).toBe(0)
+    expect(rootHelp.stdout).toMatch(/^\s+link\s/m)
+    expect(rootHelp.stdout).not.toMatch(/^\s+pair\s/m)
+    expect(rootHelp.stdout).not.toMatch(/^\s+device\s/m)
+    expect(linkHelp.exitCode).toBe(0)
+    expect(linkHelp.stdout).toContain("--name")
+    expect(linkHelp.stdout).not.toContain("--replace")
   })
 })
 
@@ -86,30 +94,26 @@ describe("device client", () => {
           data: [
             {
               id: "gpu",
-              role: "worker",
+              capabilities: ["worker"],
+              platform: "linux/x64",
               runningProcesses: 2,
               status: {
                 type: "online",
-                os: "linux",
-                arch: "x64",
                 version: "0.3.0",
-                connection: { type: "blood-p2p", route: { path: "direct", rtt: 12.4 } },
+                connection: { type: "p2p", route: { path: "direct", rtt: 12.4 } },
               },
             },
             {
               id: "dev_abc",
-              role: "desktop",
-              kind: "client",
               capabilities: ["client", "worker"],
-              workerId: "dax-studio",
               platform: "darwin/arm64",
               lastSeenAt: 1_700_000_000_000,
             },
           ],
         })
       }
-      if (method === "POST" && url.endsWith("/api/experimental/device/add")) {
-        return Response.json({ data: { id: "pair_1", code: "violin-garden-tiger-lamp", expires_in: 300 } })
+      if (method === "POST" && url.endsWith("/api/experimental/pair")) {
+        return Response.json({ data: { id: "pair_1", code: "ABEiM0RVZneImaq7zN3u_w", expires: 1_700_000_300_000 } })
       }
       if (method === "DELETE" && url.endsWith("/api/experimental/device/dev_abc")) {
         return new Response(null, { status: 204 })
@@ -124,18 +128,16 @@ describe("device client", () => {
 
     const list = await client.list()
     expect(list).toHaveLength(2)
-    expect(list[0]).toMatchObject({ id: "gpu", role: "worker", runningProcesses: 2 })
+    expect(list[0]).toMatchObject({ id: "gpu", capabilities: ["worker"], platform: "linux/x64", runningProcesses: 2 })
     expect(list[1]).toMatchObject({
       id: "dev_abc",
-      role: "desktop",
       capabilities: ["client", "worker"],
-      workerId: "dax-studio",
       current: true,
       platform: "darwin/arm64",
     })
 
     const added = await client.add({ name: "gpu" })
-    expect(added.code).toBe("violin-garden-tiger-lamp")
+    expect(added.code).toBe("ABEiM0RVZneImaq7zN3u_w")
 
     await client.remove({ id: "dev_abc" })
 
@@ -144,7 +146,7 @@ describe("device client", () => {
 
     expect(calls).toEqual([
       { method: "GET", url: "http://127.0.0.1:4096/api/experimental/device", body: undefined },
-      { method: "POST", url: "http://127.0.0.1:4096/api/experimental/device/add", body: { name: "gpu" } },
+      { method: "POST", url: "http://127.0.0.1:4096/api/experimental/pair", body: { name: "gpu", workerOnly: true } },
       { method: "DELETE", url: "http://127.0.0.1:4096/api/experimental/device/dev_abc", body: undefined },
       {
         method: "POST",
@@ -164,25 +166,24 @@ describe("device output formatting", () => {
       [
         {
           id: "gpu",
-          role: "worker",
+          capabilities: ["worker"],
+          platform: "linux/x64",
           runningProcesses: 2,
           status: {
             type: "online",
-            os: "linux",
-            arch: "x64",
             version: "0.3.0",
-            connection: { type: "blood-p2p", route: { path: "direct", rtt: 12.4 } },
+            connection: { type: "p2p", route: { path: "direct", rtt: 12.4 } },
           },
         },
         {
           id: "laptop",
-          role: "worker",
+          capabilities: ["worker"],
           lastSeenAt: now - 2 * 3_600_000,
           status: { type: "offline" },
         },
         {
           id: "dev_9a8b7c",
-          role: "client",
+          capabilities: ["client"],
           current: true,
           platform: "darwin/arm64",
           lastSeenAt: now - 5 * 60_000,
@@ -190,18 +191,18 @@ describe("device output formatting", () => {
         {
           id: "dev_phone",
           name: "iPhone",
-          role: "client",
+          capabilities: ["client"],
           lastSeenAt: now - 20_000,
         },
         {
           id: "old_abcdef",
-          role: "client",
+          capabilities: ["client"],
           legacy: true,
           lastSeenAt: now - 3 * 86_400_000,
         },
         {
           id: "pro",
-          role: "worker",
+          capabilities: ["worker"],
           status: { type: "incompatible", reason: { type: "protocol-mismatch", worker: 2, server: 3 } },
         },
       ],
@@ -210,12 +211,12 @@ describe("device output formatting", () => {
 
     expect(formatted).toBe(
       [
-        "gpu         gpu     worker        online              linux/x64  v0.3.0  blood-p2p direct 12ms  2 running processes",
+        "gpu         gpu     worker        online              linux/x64  v0.3.0  p2p direct 12ms  2 running processes",
         "laptop      laptop  worker        offline             last seen 2h ago",
         "dev_9a8b7c  Client  client        last seen 5m ago    darwin/arm64  (current)",
         "dev_phone   iPhone  client        last seen just now",
         "old_abcdef  Client  older client  last seen 3d ago",
-        "pro         pro     worker        incompatible        worker speaks protocol 2, this server needs 3; update opencode-worker on that device",
+        "pro         pro     worker        incompatible        worker speaks protocol 2, this server needs 3; update opencode-link on that device",
       ].join(EOL),
     )
   })
@@ -250,7 +251,7 @@ describe("device output formatting", () => {
     )
     const conflict = formatDeviceError({ _tag: "ConflictError", resource: "gpu", message: "paired" }, "gpu")
     expect(conflict).not.toContain("--replace")
-    expect(conflict).toContain("opencode device remove gpu")
+    expect(conflict).toContain("opencode link remove gpu")
     expect(formatDeviceError({ _tag: "DeviceNotFoundError", device: "x", message: "missing" }, "x")).toBe(
       'No device "x".',
     )
@@ -295,7 +296,7 @@ describe("device remove", () => {
     const ui = fakePrompt({ interactive: true, answer: true })
     const stdout: Array<string> = []
     const devices: ReadonlyArray<DeviceInfo> = [
-      { id: "gpu", role: "worker", runningProcesses: 3, current: true },
+      { id: "gpu", capabilities: ["worker"], runningProcesses: 3, current: true },
     ]
     const res = await Effect.runPromise(
       runDeviceRemove(
@@ -326,7 +327,7 @@ describe("device remove", () => {
     const declined = await Effect.runPromise(
       runDeviceRemove(
         {
-          list: async () => [{ id: "dev_1", role: "client" }],
+          list: async () => [{ id: "dev_1", capabilities: ["client"] }],
           remove: async ({ id }) => {
             removed.push(id)
           },
@@ -344,7 +345,7 @@ describe("device remove", () => {
     const cancelled = await Effect.runPromise(
       runDeviceRemove(
         {
-          list: async () => [{ id: "dev_1", role: "client" }],
+          list: async () => [{ id: "dev_1", capabilities: ["client"] }],
           remove: async ({ id }) => {
             removed.push(id)
           },
@@ -366,7 +367,7 @@ describe("device remove", () => {
     const res = await Effect.runPromise(
       runDeviceRemove(
         {
-          list: async () => [{ id: "gpu", role: "worker", runningProcesses: 1 }],
+          list: async () => [{ id: "gpu", capabilities: ["worker"], runningProcesses: 1 }],
           remove: async ({ id }) => {
             removed.push(id)
           },
@@ -384,14 +385,11 @@ describe("device remove", () => {
   })
 
   test("removalWarnings returns empty for normal non-current device and warns for linked desktop workers", () => {
-    expect(removalWarnings({ id: "dev_1", role: "client" })).toEqual([])
-    expect(removalWarnings({ id: "gpu", role: "worker", runningProcesses: 0 })).toEqual([])
+    expect(removalWarnings({ id: "dev_1", capabilities: ["client"] })).toEqual([])
+    expect(removalWarnings({ id: "gpu", capabilities: ["worker"], runningProcesses: 0 })).toEqual([])
     const linkedWarnings = removalWarnings({
       id: "dev_desk1",
-      role: "desktop",
-      kind: "client",
       capabilities: ["client", "worker"],
-      workerId: "dax-studio",
       runningProcesses: 2,
     })
     expect(linkedWarnings).toHaveLength(1)
@@ -423,14 +421,12 @@ describe("device update", () => {
       {
         lists: [
           [
-            { id: "dev_phone", role: "client", capabilities: ["client"], status: { type: "online" } },
+            { id: "dev_phone", capabilities: ["client"], status: { type: "online" } },
             {
               id: "dev_desk1",
-              role: "desktop",
-              kind: "client",
               capabilities: ["client", "worker"],
-              workerId: "dax-studio",
-              status: { type: "online", os: "darwin", arch: "arm64", version: "0.2.0" },
+              platform: "darwin/arm64",
+              status: { type: "online", version: "0.2.0" },
             },
           ],
         ],
@@ -455,13 +451,13 @@ describe("device update", () => {
           [
             online("gpu", "0.1.0"),
             online("cpu", "0.1.0"),
-            { id: "dev_client", role: "client" },
-            { id: "old_client", role: "client", legacy: true },
-            { id: "laptop", role: "worker", status: { type: "offline" } },
-            { id: "fresh", role: "worker", status: { type: "unpaired" } },
+            { id: "dev_client", capabilities: ["client"] },
+            { id: "old_client", capabilities: ["client"], legacy: true },
+            { id: "laptop", capabilities: ["worker"], status: { type: "offline" } },
+            { id: "fresh", capabilities: ["worker"], status: { type: "unpaired" } },
             {
               id: "pro",
-              role: "worker",
+              capabilities: ["worker"],
               status: { type: "incompatible", reason: { type: "protocol-mismatch", worker: 2, server: 3 } },
             },
           ],
@@ -477,7 +473,7 @@ describe("device update", () => {
     expect(result.stdout).toEqual([
       "Skipping laptop: offline.",
       "Skipping fresh: unpaired.",
-      "Skipping pro: incompatible, worker speaks protocol 2, this server needs 3; update opencode-worker on that device.",
+      "Skipping pro: incompatible, worker speaks protocol 2, this server needs 3; update opencode-link on that device.",
       "gpu has worker 0.2.0 ready and restarts once 2 running commands and 0 port forwards finish.",
     ])
     expect(result.stderr).toEqual(["cpu did not answer"])
@@ -490,7 +486,7 @@ describe("device update", () => {
       {
         lists: [
           [online("gpu", "0.2.0")],
-          [{ id: "gpu", role: "worker", status: { type: "offline" } }],
+          [{ id: "gpu", capabilities: ["worker"], status: { type: "offline" } }],
           [online("gpu", "0.3.0")],
         ],
         update: () => ({ version: "0.3.0", state: "downloading" }),
@@ -503,7 +499,7 @@ describe("device update", () => {
 })
 
 function online(id: string, version: string): DeviceInfo {
-  return { id, role: "worker", status: { type: "online", os: "linux", arch: "x64", version } }
+  return { id, capabilities: ["worker"], platform: "linux/x64", status: { type: "online", version } }
 }
 
 function fakePrompt(input: { readonly interactive: boolean; readonly answer?: boolean | symbol }) {
@@ -587,7 +583,7 @@ async function failure(options: Parameters<typeof updateInput>[0]) {
   return error instanceof Error ? error.message : String(error)
 }
 
-async function runDevice(args: ReadonlyArray<string>) {
+async function runLink(args: ReadonlyArray<string>) {
   const ran: Array<string> = []
   const servers: Array<Option.Option<string>> = []
   const load = (name: string) => async () => ({
@@ -597,11 +593,11 @@ async function runDevice(args: ReadonlyArray<string>) {
         servers.push(yield* Effect.serviceOption(Server).pipe(Effect.map(Option.flatten)))
       }),
   })
-  const device = Commands.commands.device.commands
+  const link = Commands.commands.link
   await Effect.runPromise(
     Runtime.run(
       Commands,
-      [device.add, device.list, device.remove, device.update].map((node) => ({
+      [link, Commands.commands.pair, link.commands.list, link.commands.remove, link.commands.update].map((node) => ({
         spec: node.spec,
         load: load(node.name),
       })),

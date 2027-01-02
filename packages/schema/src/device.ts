@@ -9,17 +9,13 @@ import { Schema } from "effect"
 import { Machine } from "./machine.js"
 import { NonNegativeInt, optional } from "./schema.js"
 
-/** The backing record category for a paired device. */
-export const Kind = Schema.Literals(["worker", "client", "legacy"]).annotate({ identifier: "Device.Kind" })
-export type Kind = typeof Kind.Type
-
 /** Capabilities enabled for a paired device on this server. */
 export const Capability = Schema.Literals(["client", "worker"]).annotate({ identifier: "Device.Capability" })
 export type Capability = typeof Capability.Type
 
 /**
  * How an online device is connected to this server.
- * `p2p` covers `blood-p2p` connections (direct WebRTC or relayed via `p2p-relay`).
+ * `p2p` covers peer-to-peer connections (direct or relayed).
  */
 export const Transport = Schema.Union([
   Schema.Struct({
@@ -33,15 +29,6 @@ export const Transport = Schema.Union([
   }),
   Schema.Struct({ type: Schema.Literal("websocket") }),
   Schema.Struct({ type: Schema.Literal("http") }),
-  Schema.Struct({
-    type: Schema.Literal("blood-p2p"),
-    route: Schema.optionalKey(
-      Schema.Struct({
-        path: Schema.Literals(["direct", "relayed"]),
-        rtt: Schema.Number.annotate({ description: "Round-trip time in milliseconds." }),
-      }),
-    ),
-  }),
 ]).annotate({ identifier: "Device.Transport" })
 export type Transport = typeof Transport.Type
 
@@ -51,11 +38,9 @@ export const Status = Schema.Union([
   Schema.Struct({ type: Schema.Literal("unpaired") }),
   /** Paired, and not currently connected. */
   Schema.Struct({ type: Schema.Literal("offline") }),
-  /** Currently connected. Worker devices report OS/arch/version; clients may omit them. */
+  /** Currently connected. Worker devices report version; clients may omit it. */
   Schema.Struct({
     type: Schema.Literal("online"),
-    os: Schema.optionalKey(Schema.String),
-    arch: Schema.optionalKey(Schema.String),
     version: Schema.optionalKey(Schema.String),
     connection: Schema.optionalKey(Transport),
   }),
@@ -68,13 +53,10 @@ export type Status = typeof Status.Type
 export const Info = Schema.Struct({
   id: Schema.String,
   name: Schema.optional(Schema.NullOr(Schema.String)),
-  /** Open string (`"worker"`, `"client"`, `"desktop"`, or future roles). */
-  role: Schema.String,
-  kind: Kind,
   /** Capabilities enabled for this device (`["client"]`, `["worker"]`, or `["client", "worker"]`). */
-  capabilities: Schema.optional(Schema.Array(Capability)),
-  /** Linked worker machine ID when this client device also provides worker capability. */
-  workerId: Schema.optional(Schema.NullOr(Schema.String)),
+  capabilities: Schema.Array(Capability),
+  /** True for older legacy password-derived session tokens; omitted otherwise. */
+  legacy: Schema.optional(Schema.Boolean),
   platform: Schema.optional(Schema.NullOr(Schema.String)),
   /** Unix epoch milliseconds when the device was paired, if known. */
   pairedAt: Schema.optional(Schema.NullOr(Schema.Int)),
@@ -92,25 +74,27 @@ export type Info = typeof Info.Type
 export const Summary = Schema.Struct({
   id: Schema.String,
   name: Schema.optional(Schema.NullOr(Schema.String)),
-  role: Schema.String,
-  kind: Kind,
+  capabilities: Schema.Array(Capability),
   platform: Schema.optional(Schema.NullOr(Schema.String)),
 }).annotate({ identifier: "Device.Summary" })
 export type Summary = typeof Summary.Type
 
-/** Request body for `POST /api/experimental/device/add`: create a worker-only pre-named pairing code. */
-export const AddPayload = Schema.Struct({
-  name: Schema.String,
-}).annotate({ identifier: "Device.AddPayload" })
-export type AddPayload = typeof AddPayload.Type
+/** Request body for `POST /api/experimental/pair`: create a pairing code, optionally worker-only or pre-named. */
+export const PairPayload = Schema.Struct({
+  /** Optional pre-assigned worker machine name (must be a valid, unused machine name). */
+  name: optional(Schema.String),
+  /** Restrict the pairing code to worker enrollment over P2P (refused at `GET /auth/connect/:code`). Defaults to `true` when `name` is set. */
+  workerOnly: optional(Schema.Boolean),
+}).annotate({ identifier: "Device.PairPayload" })
+export type PairPayload = typeof PairPayload.Type
 
-/** Response body for `POST /api/experimental/device/add`. */
-export const AddResult = Schema.Struct({
+/** Response body for `POST /api/experimental/pair`. */
+export const PairResult = Schema.Struct({
   id: Schema.String,
   code: Schema.String,
-  expires_in: Schema.Int,
-}).annotate({ identifier: "Device.AddResult" })
-export type AddResult = typeof AddResult.Type
+  expires: Schema.Int.annotate({ description: "When the pairing code expires, in milliseconds since the Unix epoch." }),
+}).annotate({ identifier: "Device.PairResult" })
+export type PairResult = typeof PairResult.Type
 
 /** Request body for `POST /api/experimental/device/self/worker`. */
 export const RegisterSelfWorkerPayload = Schema.Struct({
@@ -163,7 +147,6 @@ export const PairState = Schema.Literals([
   "paired",
   "cancelled",
   "expired",
-  "guess_limit",
   "policy",
 ]).annotate({ identifier: "Device.PairState" })
 export type PairState = typeof PairState.Type

@@ -144,17 +144,6 @@ export const DeviceEndpoints = [
       "Remove a paired device (worker, client, or older legacy token), immediately closing live connections, deleting push registrations, and invalidating tickets.",
     ),
   ),
-  HttpApiEndpoint.post("device.add", "/api/experimental/device/add", {
-    payload: Device.AddPayload,
-    success: Schema.Struct({ data: Device.AddResult }),
-    error: [InvalidRequestError, ForbiddenError, ConflictError, ServiceUnavailableError],
-  }).annotateMerge(
-    deviceAnnotations(
-      "add",
-      "Create pre-named worker pairing code",
-      "Create a short-lived, single-use four-word pairing code reserved for a worker with the given name.",
-    ),
-  ),
   HttpApiEndpoint.post("device.self.worker.register", "/api/experimental/device/self/worker", {
     payload: Device.RegisterSelfWorkerPayload,
     success: Schema.Struct({ data: Device.SelfWorkerResult }),
@@ -188,6 +177,17 @@ export const DeviceEndpoints = [
       "Ask an online worker device to update itself to a version, fetched and verified from its own update source, and return its first answer. `drain` (the default) waits for running commands and port forwards to finish; `force` stops them.",
     ),
   ),
+  HttpApiEndpoint.post("pair.create", "/api/experimental/pair", {
+    payload: Device.PairPayload,
+    success: Schema.Struct({ data: Device.PairResult }),
+    error: [InvalidRequestError, ForbiddenError, ConflictError, ServiceUnavailableError],
+  }).annotateMerge(
+    pairAnnotations(
+      "create",
+      "Create a pairing code",
+      "Create a short-lived, single-use 22-character pairing token, optionally restricted to a worker or reserved for a worker with the given name.",
+    ),
+  ),
   HttpApiEndpoint.delete("pair.cancel", "/api/experimental/pair/:id", {
     params: { id: Schema.String },
     success: HttpApiSchema.NoContent,
@@ -207,7 +207,7 @@ export const DeviceEndpoints = [
     pairAnnotations(
       "status",
       "Get pairing invitation status",
-      "Check whether a pairing invitation is still pending or has settled (paired, cancelled, expired, guess_limit, or policy), with the paired device summary when paired.",
+      "Check whether a pairing invitation is still pending or has settled (paired, cancelled, expired, or policy), with the paired device summary when paired.",
     ),
   ),
   HttpApiEndpoint.post("device.file.ticket", "/api/experimental/device/file/ticket", {

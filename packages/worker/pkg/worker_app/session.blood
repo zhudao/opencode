@@ -79,7 +79,7 @@ pub fn proposed_device_name(override_name: Option<str>) -> str needs { std.sys.F
     system_hostname()
 }
 
-/// Formats the public-only JSON payload for `opencode-worker pubkey --json`.
+/// Formats the public-only JSON payload for `opencode-link pubkey --json`.
 /// Takes ONLY the 32-byte public key — never accepts or exposes secret seed bytes.
 pub fn format_pubkey_json(pub_key: [u8; 32], hostname: str, platform: str, version: str) -> str {
     let hex = std.enc.hex_32(pub_key)
@@ -115,7 +115,7 @@ pub fn dispatch_to_worker(
     mut pm: worker_engine.ProcessManager,
     msg: worker_proto.ToWorker,
     max_message: u64,
-) -> Vec<worker_proto.FromWorker> needs { std.sys.Process, std.sys.Fs } {
+) -> Vec<worker_proto.FromWorker> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let out = Vec.new<worker_proto.FromWorker>()
     match msg {
         .Start { id, argv, cwd, env, stdin, output_file } => {

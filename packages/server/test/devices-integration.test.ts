@@ -2,20 +2,37 @@ import { describe, expect } from "bun:test"
 import { createECDH, randomBytes } from "node:crypto"
 import { createServer } from "node:http"
 import { NodeHttpServer } from "@effect/platform-node"
+import { Bus } from "@opencode/core/bus"
 import { Devices } from "@opencode/core/device"
+import { BrowserTunnelGateway } from "@opencode/core/experimental/browser-tunnel/index"
 import { Identity } from "@opencode/core/machine/identity"
 import { Machine } from "@opencode/core/machine/index"
 import { Link } from "@opencode/core/machine/link"
-import { P2p } from "@opencode/core/machine/p2p"
-import { MAX_FRAME_BYTES, type PeerStream } from "@opencode/core/machine/p2p-binding"
+import { CloseReason, type CloseReasonCode, P2p } from "@opencode/core/machine/p2p"
+import {
+  MAX_FRAME_BYTES,
+  type Binding,
+  type BindOptions,
+  type EnrollReq,
+  type PeerConn,
+  type PeerEndpoint,
+  type PeerStream,
+  type TokenLookupKey,
+  type TokenPairId,
+  type TokenPairTable,
+} from "@opencode/core/machine/p2p-binding"
+import { Event as ConfigEvent } from "@opencode/schema/config"
 import { ServerAuth } from "@opencode/server/auth"
 import { ServerPairing } from "@opencode/server/pairing"
 import { createRoutes } from "@opencode/server/routes"
 import { DeviceStreamTracker } from "@opencode/server/stream-tracker"
+import { makeGlobalNode } from "@opencode/util/effect/app-node"
+import type { LayerNode } from "@opencode/util/effect/layer-node"
 import { Cause, Context, Effect, Exit, Layer, Option, Queue, Scope, Stream, Tracer } from "effect"
 import { HttpRouter, HttpServer } from "effect/http"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
+import { DeviceP2p, DevicesFlag } from "../src/handlers/device"
 import { ServerProcess } from "../src/process"
 
 const PASSWORD = "integration-secret-password"
@@ -171,6 +188,7 @@ async function readHttpResponse(stream: PeerStream): Promise<{
 const bootRealEffectServer = Effect.fnUntraced(function* (options?: {
   readonly devicesFlag?: boolean
   readonly policyDeny?: boolean
+  readonly overrides?: LayerNode.Replacements
 }) {
   const tmp = yield* tmpdirScoped("opencode-devices-integration-")
   const devicesEnabled = options?.devicesFlag ?? true
@@ -203,6 +221,7 @@ const bootRealEffectServer = Effect.fnUntraced(function* (options?: {
         config: { directory: tmp.path, project: false, content: JSON.stringify(configObj) },
       },
       () => [base],
+      options?.overrides ?? [],
     ).pipe(Layer.provideMerge(NodeHttpServer.layerHttpServices)),
     serverScope,
   )
@@ -226,7 +245,7 @@ const bootRealEffectServer = Effect.fnUntraced(function* (options?: {
 
 describe("Devices Phase 1 real Effect server integration", () => {
   it.live(
-    "1. POST /api/pair (4 words) -> GET /auth/connect/<words> -> ocdev_ token -> device list -> DELETE revokes (401) & kills tracked streams",
+    "1. POST /api/pair (22-char token) -> GET /auth/connect/<token> -> ocdev_ token -> device list -> DELETE revokes (401) & kills tracked streams",
     () =>
       Effect.gen(function* () {
         const srv = yield* bootRealEffectServer({ devicesFlag: true })
@@ -242,7 +261,7 @@ describe("Devices Phase 1 real Effect server integration", () => {
         expect(typeof info.capabilities?.devices?.p2pPairing).toBe("boolean")
         expect(Array.isArray(info.relays)).toBe(true)
 
-        // Issue four-word pairing code.
+        // Issue 22-char pairing token.
         const pairRes = yield* srv.req("/api/pair", {
           method: "POST",
           headers: { authorization: PASSWORD_AUTH },
@@ -252,21 +271,19 @@ describe("Devices Phase 1 real Effect server integration", () => {
           id: string
           code: string
           expires_in: number
-          words: boolean
         }
         expect(pair.id).toMatch(/^pair_/)
-        expect(pair.words).toBe(true)
+        expect("words" in pair).toBe(false)
         expect(pair.expires_in).toBe(300)
-        expect(pair.code.split("-")).toHaveLength(4)
+        expect(pair.code).toMatch(/^[A-Za-z0-9_-]{21}[AQgw]$/)
 
-        // HTML navigation canonicalizes mixed-case/space-separated words without consuming or counting misses.
-        const messy = pair.code.split("-").map((w) => w.toUpperCase()).join(" ")
+        // HTML navigation trims surrounding ASCII whitespace and preserves case without consuming the token.
+        const messy = `  ${pair.code}  `
         const redirectRes = yield* srv.req(`/auth/connect/${encodeURIComponent(messy)}`, {
           headers: { accept: "text/html" },
         })
         expect(redirectRes.status).toBe(302)
         expect(redirectRes.headers.get("location")).toBe(`/#pair=${encodeURIComponent(pair.code)}`)
-        expect(yield* srv.pairing.missCount()).toBe(0)
 
         // Redeem as JSON -> issues per-device ocdev_ token independent of server password.
         const connectRes = yield* srv.req(`/auth/connect/${pair.code}?name=${encodeURIComponent("Test Phone")}`, {
@@ -282,13 +299,13 @@ describe("Devices Phase 1 real Effect server integration", () => {
         })
         expect(listRes.status).toBe(200)
         const listBody = (yield* Effect.promise(() => listRes.json())) as {
-          data: Array<{ id: string; name: string | null; role: string; kind: string; current: boolean }>
+          data: Array<{ id: string; name: string | null; capabilities: string[]; legacy?: boolean; current: boolean }>
         }
-        const clientEntry = listBody.data.find((d) => d.kind === "client")
+        const clientEntry = listBody.data.find((d) => d.capabilities.includes("client") && !d.legacy)
         expect(clientEntry).toBeDefined()
         expect(clientEntry!.id).toMatch(/^dev_/)
         expect(clientEntry!.name).toBe("Test Phone")
-        expect(clientEntry!.role).toBe("client")
+        expect(clientEntry!.capabilities).toEqual(["client"])
         expect(clientEntry!.current).toBe(true)
 
         // Register a live stream handle for this client in DeviceStreamTracker.
@@ -347,13 +364,12 @@ describe("Devices Phase 1 real Effect server integration", () => {
         })
         expect(pairedRes.status).toBe(200)
         const pairedBody = (yield* Effect.promise(() => pairedRes.json())) as {
-          data: { id: string; status: string; device?: { id: string; name: string | null; role: string; kind: string } }
+          data: { id: string; status: string; device?: { id: string; name: string | null; capabilities: string[] } }
         }
         expect(pairedBody.data.status).toBe("paired")
         expect(pairedBody.data.device?.id).toMatch(/^dev_/)
         expect(pairedBody.data.device?.name).toBe("Tablet")
-        expect(pairedBody.data.device?.role).toBe("client")
-        expect(pairedBody.data.device?.kind).toBe("client")
+        expect(pairedBody.data.device?.capabilities).toEqual(["client"])
 
         // Second invitation: pending -> cancelled via DELETE.
         const pair2Res = yield* srv.req("/api/pair", {
@@ -385,41 +401,46 @@ describe("Devices Phase 1 real Effect server integration", () => {
   )
 
   it.live(
-    "3. POST /api/experimental/device/add issues worker-only code refused at GET /auth/connect/:code (401) without burning or counting misses",
+    "3. POST /api/experimental/pair issues worker-only and normal codes with ms-epoch expires",
     () =>
       Effect.gen(function* () {
         const srv = yield* bootRealEffectServer({ devicesFlag: true })
 
         // Issue a normal client-redeemable code alongside the worker-only code.
-        const normalRes = yield* srv.req("/api/pair", {
-          method: "POST",
-          headers: { authorization: PASSWORD_AUTH },
-        })
-        const normal = (yield* Effect.promise(() => normalRes.json())) as { id: string; code: string }
-
-        // Issue a pre-named worker-only code.
-        const addRes = yield* srv.req("/api/experimental/device/add", {
+        const normalRes = yield* srv.req("/api/experimental/pair", {
           method: "POST",
           headers: { authorization: PASSWORD_AUTH, "content-type": "application/json" },
-          body: JSON.stringify({ name: "gpu-box" }),
+          body: JSON.stringify({}),
         })
+        expect(normalRes.status).toBe(200)
+        const normal = ((yield* Effect.promise(() => normalRes.json())) as { data: { id: string; code: string; expires: number } }).data
+
+        // Issue a pre-named worker-only code.
+        const before = Date.now()
+        const addRes = yield* srv.req("/api/experimental/pair", {
+          method: "POST",
+          headers: { authorization: PASSWORD_AUTH, "content-type": "application/json" },
+          body: JSON.stringify({ name: "gpu-box", workerOnly: true }),
+        })
+        const after = Date.now()
         expect(addRes.status).toBe(200)
         const added = (yield* Effect.promise(() => addRes.json())) as {
-          data: { id: string; code: string; expires_in: number }
+          data: { id: string; code: string; expires: number }
         }
         expect(added.data.id).toMatch(/^pair_/)
-        expect(added.data.code.split("-")).toHaveLength(4)
-        expect(added.data.expires_in).toBe(300)
+        expect(added.data.code).toMatch(/^[A-Za-z0-9_-]{21}[AQgw]$/)
+        expect(Number.isInteger(added.data.expires)).toBe(true)
+        expect(added.data.expires).toBeGreaterThanOrEqual(before + 300_000)
+        expect(added.data.expires).toBeLessThanOrEqual(after + 300_000)
 
-        // Hit /auth/connect with the worker-only code > MAX_MISSES (10) times: every attempt is 401,
-        // miss counter stays 0, and neither the worker invitation nor the normal invitation is burned.
+        // Repeated /auth/connect attempts with the worker-only token return 401 without consuming
+        // either the worker invitation or the normal invitation.
         for (let i = 0; i < 12; i++) {
           const attempt = yield* srv.req(`/auth/connect/${added.data.code}`, {
             headers: { accept: "application/json" },
           })
           expect(attempt.status).toBe(401)
         }
-        expect(yield* srv.pairing.missCount()).toBe(0)
 
         const workerStatus = yield* srv.req(`/api/experimental/pair/${added.data.id}`, {
           headers: { authorization: PASSWORD_AUTH },
@@ -454,9 +475,9 @@ describe("Devices Phase 1 real Effect server integration", () => {
         })
         expect(listRes.status).toBe(200)
         const listBody = (yield* Effect.promise(() => listRes.json())) as {
-          data: Array<{ id: string; kind: string; platform: string | null; current: boolean }>
+          data: Array<{ id: string; capabilities: string[]; legacy?: boolean; platform: string | null; current: boolean }>
         }
-        const oldEntry = listBody.data.find((d) => d.kind === "legacy")
+        const oldEntry = listBody.data.find((d) => d.legacy === true)
         expect(oldEntry).toBeDefined()
         expect(oldEntry!.id).toMatch(/^old_/)
         expect(oldEntry!.platform).toBe("LegacyClient/1.0")
@@ -603,11 +624,11 @@ describe("Devices Phase 1 real Effect server integration", () => {
       })
       expect(pairRes.status).toBe(200)
       const pair = (yield* Effect.promise(() => pairRes.json())) as {
+        id?: string
         code: string
         expires_in: number
-        words?: boolean
       }
-      expect(pair.words).toBeUndefined()
+      expect(pair.id).toBeUndefined()
       expect(pair.code).toMatch(/^[A-Za-z0-9_-]{22}$/)
 
       const connectRes = yield* srv.req(`/auth/connect/${pair.code}`, {
@@ -642,7 +663,7 @@ describe("Devices Phase 1 real Effect server integration", () => {
         config: { directory: tmp.path, project: false, content: JSON.stringify({ experimental: { devices: true } }) },
       })
       const base = HttpServer.formatAddress(server.address)
-      const secretCode = "violin-garden-tiger-lamp"
+      const secretCode = "ABEiM0RVZneImaq7zN3u_w"
       const res = yield* Effect.promise(() =>
         fetch(new URL(`/auth/connect/${secretCode}`, base), {
           headers: { accept: "application/json" },
@@ -775,7 +796,7 @@ describe("Devices Phase 1 real Effect server integration", () => {
     const clientKey = new Uint8Array(randomBytes(32))
     const enrolled = yield* srv.devices.enrollP2pDevice({
       key: clientKey,
-      role: "desktop",
+      role: "client",
       name,
       platform: "darwin/arm64",
     })
@@ -783,7 +804,7 @@ describe("Devices Phase 1 real Effect server integration", () => {
     const duplex = P2p.peerStreamToDuplex(serverStream)
     P2p.httpPrincipals.set(duplex, {
       id: enrolled.id,
-      role: "desktop",
+      role: "client",
       key: Devices.encodePublicKey(clientKey),
       name,
       platform: "darwin/arm64",
@@ -870,14 +891,12 @@ describe("Devices Phase 1 real Effect server integration", () => {
 
       // Unified device list folds dax-macbook into the desktop row.
       const list = JSON.parse((yield* desktop.send("GET", "/api/experimental/device")).body) as {
-        data: Array<{ id: string; role: string; capabilities: string[]; workerId?: string; current: boolean }>
+        data: Array<{ id: string; capabilities: string[]; current: boolean }>
       }
       expect(list.data.some((d) => d.id === "dax-macbook")).toBe(false)
       expect(list.data.find((d) => d.id === desktop.id)).toMatchObject({
         id: desktop.id,
-        role: "desktop",
         capabilities: ["client", "worker"],
-        workerId: "dax-macbook",
         current: true,
       })
     }),
@@ -901,11 +920,10 @@ describe("Devices Phase 1 real Effect server integration", () => {
       expect(desktop.duplex.destroyed).toBe(false)
 
       const list = JSON.parse((yield* desktop.send("GET", "/api/experimental/device")).body) as {
-        data: Array<{ id: string; capabilities: string[]; workerId?: string }>
+        data: Array<{ id: string; capabilities: string[] }>
       }
       const row = list.data.find((d) => d.id === desktop.id)
       expect(row?.capabilities).toEqual(["client"])
-      expect(row?.workerId).toBeUndefined()
 
       // Also works via an ocdev_ device token.
       const tokenClient = yield* srv.devices.createTokenClient({ name: "Web Desktop", platform: "darwin" })
@@ -1030,6 +1048,340 @@ describe("Devices Phase 1 real Effect server integration", () => {
         ),
       )) as { data: unknown[] }
       expect(finalList.data).toEqual([])
+    }),
+  )
+
+  it.live("9. P2P enrollment rolls back on send failure or mid-flight cancel, blocks HTTP race, and devices:false tears down & rebinds cleanly", () =>
+    Effect.gen(function* () {
+      let flagEnabled = true
+      const flagOverride = DevicesFlag.node.replace(
+        makeGlobalNode({
+          service: DevicesFlag.Service,
+          layer: Layer.succeed(
+            DevicesFlag.Service,
+            DevicesFlag.Service.of({
+              enabled: Effect.sync(() => flagEnabled),
+              relays: Effect.succeed(false as const),
+            }),
+          ),
+          deps: [],
+        }),
+      )
+      const srv = yield* bootRealEffectServer({ devicesFlag: true, overrides: [flagOverride] })
+      const bus = Context.get(srv.context, Bus.Service)
+      const deviceP2p = Context.get(srv.context, DeviceP2p.Service)
+      const browserTunnel = Context.get(srv.context, BrowserTunnelGateway.Service)
+
+      const makeLookupKey = (): TokenLookupKey => ({
+        lookupSeed: new Uint8Array(32).fill(5),
+        lookupIdentity: {
+          publicKey: new Uint8Array(32).fill(6),
+          id: "06".repeat(32),
+          sign: async () => new Uint8Array(64),
+        },
+        lookupPub: new Uint8Array(32).fill(6),
+        lookupPubHex: "06".repeat(32),
+        lookupHash: new Uint8Array(32).fill(8),
+        psk: new Uint8Array(32).fill(9),
+        wipe: () => {},
+      })
+
+      let nextGen = 1
+      let lastInsertedId: TokenPairId = { slot: 0, gen: 1 }
+      let nextClaimReq: EnrollReq | undefined
+      let bindOptions: BindOptions | undefined
+      let bindCount = 0
+      const closedReasons: Array<CloseReasonCode | undefined> = []
+      let onCloseSignal = Promise.withResolvers<void>()
+      let onBindSignal = Promise.withResolvers<void>()
+
+      const binding: Binding = {
+        bun: {
+          CloseReason,
+          MAX_FRAME_BYTES,
+          DEFAULT_RELAY_URL: "wss://p2p.anoma.ly/ws",
+          DEFAULT_STUN_ADDR: "p2p.anoma.ly:3478",
+          async bind(opts) {
+            bindOptions = opts
+            bindCount += 1
+            const endpoint: PeerEndpoint = {
+              id: `server-${bindCount}`,
+              publicKey: new Uint8Array(32).fill(7),
+              udpPort: 40000,
+              udpPortV6: 40001,
+              signal: {
+                authed: false,
+                id: `server-${bindCount}`,
+                urls: [],
+                async pairPublish(p) {
+                  return { lookupPubHex: "00".repeat(32), seq: p.seq, status: p.status, ttlSecs: p.ttlSecs ?? 300 }
+                },
+              },
+              async connect() {
+                throw new Error("not implemented")
+              },
+              async accept() {
+                return null
+              },
+              async updateRelays() {},
+              async close(c) {
+                closedReasons.push(c?.reason)
+                onCloseSignal.resolve()
+              },
+            }
+            onBindSignal.resolve()
+            return endpoint
+          },
+          toCarrier(stream) {
+            return {
+              send: (msg) => stream.write(msg),
+              receive: async () => {
+                const msg = await stream.read()
+                if (msg === null) throw new Error("closed")
+                return msg
+              },
+              close: () => stream.close(),
+            }
+          },
+        },
+        pair: {
+          TOKEN_PAIR_PROTOCOL: "opencode-pair-token/1",
+          PAIR_TOKEN_BYTES: 16,
+          PAIR_TOKEN_LENGTH: 22,
+          TOKEN_PAIR_DEFAULT_TTL_MS: 300_000,
+          TOKEN_PAIR_DEFAULT_MAX_ACTIVE: 8,
+          encodePairToken: () => "ABEiM0RVZneImaq7zN3u_w",
+          generatePairToken: () => "ABEiM0RVZneImaq7zN3u_w",
+          parsePairToken: () => new Uint8Array(16),
+          deriveTokenLookupKey: async () => makeLookupKey(),
+          TokenPairTable: class implements TokenPairTable {
+            activeCount() {
+              return 1
+            }
+            prune() {
+              return 0
+            }
+            state() {
+              return "pending" as const
+            }
+            async insert() {
+              lastInsertedId = { slot: 0, gen: nextGen++ }
+              return { id: lastInsertedId, keys: makeLookupKey() }
+            }
+            async claim() {
+              return { id: lastInsertedId, req: nextClaimReq! }
+            }
+            async respond() {
+              return new Uint8Array([0x33])
+            }
+            cancel() {
+              return true
+            }
+            wipe() {}
+          },
+        },
+      }
+
+      const makePairConn = (remoteKey: Uint8Array, serverStream: PeerStream) => {
+        let closed = false
+        let closeReason: CloseReasonCode | null = null
+        let delivered = false
+        const listeners = new Set<(reason: CloseReasonCode, retryable: boolean) => void>()
+        const done = Promise.withResolvers<CloseReasonCode | null>()
+        const finish = (reason: CloseReasonCode) => {
+          if (closed) return
+          closed = true
+          closeReason = reason
+          for (const fn of listeners) fn(reason, false)
+          done.resolve(reason)
+        }
+        const conn: PeerConn = {
+          remoteId: Buffer.from(remoteKey).toString("hex"),
+          remoteKey,
+          remotePeerKey: remoteKey,
+          protocol: P2p.PROTOCOL_PAIR,
+          isInitiator: false,
+          mode: "direct-lan",
+          rttMs: 1,
+          get closed() {
+            return closed
+          },
+          get closeReason() {
+            return closeReason
+          },
+          get phase() {
+            return closed ? "closed" : "connected"
+          },
+          openStream: () => serverStream,
+          acceptStream: async () => {
+            if (delivered) return null
+            delivered = true
+            return serverStream
+          },
+          onClose: (fn) => {
+            listeners.add(fn)
+            return () => listeners.delete(fn)
+          },
+          describe: () => ({ type: "blood-p2p", route: { path: "direct", rtt: 1 } }),
+          close: () => finish(CloseReason.LocalClose),
+          abort: async (reason = CloseReason.Aborted) => finish(reason),
+        }
+        return { conn, done: done.promise }
+      }
+
+      yield* deviceP2p
+        .attach({
+          emitConnection: (socket) => srv.rawServer.emit("connection", socket),
+          isServerReady: () => true,
+        })
+        .pipe(
+          Effect.provideService(P2p.Testing, {
+            offline: true,
+            load: async () => binding,
+            watch: () => {},
+          }),
+        )
+
+      const issueViaHttp = () =>
+        Effect.gen(function* () {
+          const res = yield* srv.req("/api/pair", { method: "POST", headers: { authorization: PASSWORD_AUTH } })
+          expect(res.status).toBe(200)
+          return (yield* Effect.promise(() => res.json())) as { id: string; code: string }
+        })
+
+      // H6a: TokenResp send failure rolls back the newly enrolled device and cancels the invitation.
+      const inv1 = yield* issueViaHttp()
+      expect(bindCount).toBe(1)
+      const key1 = new Uint8Array(randomBytes(32))
+      nextClaimReq = { ed25519Pub: key1, role: "client", name: "FailSend", platform: "ios" }
+      const [s1Server, s1Client] = MemoryPeerStream.pair(1)
+      s1Server.write = async () => {
+        throw new Error("write failed")
+      }
+      const p1 = makePairConn(key1, s1Server)
+      bindOptions!.onConnection!(p1.conn)
+      yield* Effect.promise(() => s1Client.write(new Uint8Array([0x01])))
+      expect(yield* Effect.promise(() => p1.done)).toBe(CloseReason.Aborted)
+      expect(yield* srv.devices.lookupByKey(key1)).toBeUndefined()
+      expect(yield* srv.pairing.status(inv1.id)).toEqual({ state: "cancelled" })
+
+      // H6b: Cancellation while TokenResp is in flight causes commit to fail and rolls back the device.
+      const inv2 = yield* issueViaHttp()
+      const key2 = new Uint8Array(randomBytes(32))
+      nextClaimReq = { ed25519Pub: key2, role: "client", name: "CancelMid", platform: "ios" }
+      const [s2Server, s2Client] = MemoryPeerStream.pair(2)
+      const origWrite2 = s2Server.write.bind(s2Server)
+      s2Server.write = async (bytes) => {
+        await Effect.runPromise(srv.pairing.cancel(inv2.id, "cancelled"))
+        return origWrite2(bytes)
+      }
+      const p2 = makePairConn(key2, s2Server)
+      bindOptions!.onConnection!(p2.conn)
+      yield* Effect.promise(() => s2Client.write(new Uint8Array([0x01])))
+      expect(yield* Effect.promise(() => p2.done)).toBe(CloseReason.Aborted)
+      expect(yield* srv.devices.lookupByKey(key2)).toBeUndefined()
+      expect(yield* srv.pairing.status(inv2.id)).toEqual({ state: "cancelled" })
+
+      // H6c: Concurrent HTTP redemption while P2P holds the reservation is rejected (401); P2P commits once.
+      const inv3 = yield* issueViaHttp()
+      const key3 = new Uint8Array(randomBytes(32))
+      nextClaimReq = { ed25519Pub: key3, role: "client", name: "Winner", platform: "ios" }
+      const [s3Server, s3Client] = MemoryPeerStream.pair(3)
+      const origWrite3 = s3Server.write.bind(s3Server)
+      let httpRaceStatus = 0
+      s3Server.write = async (bytes) => {
+        const res = await fetch(new URL(`/auth/connect/${encodeURIComponent(inv3.code)}`, srv.base), {
+          headers: { accept: "application/json" },
+        })
+        httpRaceStatus = res.status
+        return origWrite3(bytes)
+      }
+      const p3 = makePairConn(key3, s3Server)
+      bindOptions!.onConnection!(p3.conn)
+      yield* Effect.promise(() => s3Client.write(new Uint8Array([0x01])))
+      expect(yield* Effect.promise(() => s3Client.read())).toEqual(new Uint8Array([0x33]))
+      expect(yield* Effect.promise(() => s3Client.read())).toBeNull()
+      p3.conn.close()
+      expect(httpRaceStatus).toBe(401)
+      const winner = yield* srv.devices.lookupByKey(key3)
+      expect(winner).toBeDefined()
+      expect((yield* srv.devices.list()).length).toBe(1)
+
+      // H8: Connect a real worker WS link, track device/legacy/password streams, hold a pending invite & tunnel ticket,
+      // then flip devices: false and verify teardown, followed by devices: true re-binding cleanly.
+      const desktop = yield* attachDesktopP2p(srv)
+      const workerIdentity = Identity.fromSeed(new Uint8Array(randomBytes(32)))
+      const reg = yield* desktop.send("POST", "/api/experimental/device/self/worker", {
+        key: Devices.encodePublicKey(workerIdentity.publicKey),
+        name: "h8-worker",
+      })
+      expect(reg.status).toBe(200)
+      const { serverPub } = (JSON.parse(reg.body) as { data: { workerId: string; serverPub: string } }).data
+
+      const wsUrl = new URL("/api/experimental/device/link", srv.base)
+      wsUrl.protocol = "ws:"
+      const messages = yield* Queue.unbounded<Uint8Array, Cause.Done>()
+      const wsOpened = Promise.withResolvers<boolean>()
+      const wsClosed = Promise.withResolvers<void>()
+      const ws = yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          const socket = Object.assign(new WebSocket(wsUrl), { binaryType: "arraybuffer" })
+          socket.addEventListener("open", () => wsOpened.resolve(true))
+          socket.addEventListener("message", (event) => {
+            if (event.data instanceof ArrayBuffer) Queue.offerUnsafe(messages, new Uint8Array(event.data))
+          })
+          socket.addEventListener("close", () => {
+            Queue.endUnsafe(messages)
+            wsOpened.resolve(false)
+            wsClosed.resolve()
+          })
+          return socket
+        }),
+        (socket) => Effect.sync(() => socket.close()),
+      )
+      expect(yield* Effect.promise(() => wsOpened.promise)).toBe(true)
+      yield* Link.connect(
+        {
+          receive: Queue.take(messages).pipe(Effect.mapError(() => new Link.Closed())),
+          send: (message: Uint8Array) => Effect.sync(() => ws.send(new Uint8Array(message))),
+        },
+        { home: Devices.decodePublicKey(serverPub)!, identity: workerIdentity },
+      )
+
+      const pendingInv = yield* issueViaHttp()
+      const pendingTunnel = yield* browserTunnel.issueTicket({
+        connectionID: "h8-conn",
+        protocol: 1,
+        principalId: winner!.id,
+      })
+      const legacyHash = "b".repeat(64)
+      let devClosed = false
+      let legacyClosed = false
+      let pwClosed = false
+      srv.streamTracker.register(winner!.id, { close: () => (devClosed = true) })
+      srv.streamTracker.register(legacyHash, { close: () => (legacyClosed = true) })
+      srv.streamTracker.register(ServerAuth.PASSWORD_PRINCIPAL_ID, { close: () => (pwClosed = true) })
+
+      onCloseSignal = Promise.withResolvers<void>()
+      flagEnabled = false
+      yield* bus.publish(ConfigEvent.Updated, {})
+      yield* Effect.promise(() => Promise.all([onCloseSignal.promise, wsClosed.promise]))
+
+      expect(closedReasons).toEqual([CloseReason.Shutdown])
+      expect(yield* srv.pairing.status(pendingInv.id)).toEqual({ state: "cancelled" })
+      expect(devClosed).toBe(true)
+      expect(legacyClosed).toBe(false)
+      expect(pwClosed).toBe(false)
+      expect(
+        yield* browserTunnel.consumeTicket({ ticket: pendingTunnel.ticket, connectionID: "h8-conn", protocol: 1 }),
+      ).toBeUndefined()
+
+      // Flipping devices back to true re-binds the P2P endpoint cleanly (since paired devices exist).
+      onBindSignal = Promise.withResolvers<void>()
+      flagEnabled = true
+      yield* bus.publish(ConfigEvent.Updated, {})
+      yield* Effect.promise(() => onBindSignal.promise)
+      expect(bindCount).toBe(2)
     }),
   )
 })
